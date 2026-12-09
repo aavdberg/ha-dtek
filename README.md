@@ -99,6 +99,18 @@ adding it as a custom repository first.
    - **Manual queue selection**: Directly enter your queue identifier (e.g. `GPV1.2`).
 5. Click **Submit**.
 
+### Public portal access (Dnipro)
+
+The Dnipro public portal can sometimes return an Incapsula security challenge to
+automated requests, preventing address and outage data from loading ([#28](https://github.com/aavdberg/ha-dtek/issues/28), [#29](https://github.com/aavdberg/ha-dtek/issues/29)).
+For **Automatic address lookup** or **Manual queue selection**, you can optionally
+provide **Portal access** during setup. Open the outages page in a browser, then
+in DevTools → Network select an `ajax` request and choose **Copy as cURL**. Paste
+the copied command into the field. The integration extracts and stores only the
+`_csrf-dtek-dnem` cookie; other cookies in the command are ignored. You can
+replace it later in the integration options. If the portal rejects the saved
+cookie, Home Assistant asks you to paste a fresh request during reauthentication.
+
 ### Personal Cabinet reauthentication
 
 If saved cabinet credentials are rejected, follow Home Assistant's
