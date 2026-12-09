@@ -138,6 +138,23 @@ async def test_reauth_routes_to_cookie_form_only_when_cookie_is_rejected(
     validation.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_reauth_without_cabinet_phone_requests_cookie_directly(
+    reauth_flow: tuple[DtekConfigFlow, MagicMock, dict[str, MagicMock]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flow, entry, _ = reauth_flow
+    entry.data["csrf_cookie"] = "synthetic-cookie"
+    entry.data.pop("phone")
+    validation = AsyncMock()
+    monkeypatch.setattr("custom_components.dtek.config_flow._validate_csrf_cookie", validation)
+
+    result = await flow.async_step_reauth(entry.data)
+
+    assert result["step_id"] == "reauth_csrf"
+    validation.assert_not_awaited()
+
+
 @pytest.fixture(autouse=True)
 def _stop_patches() -> object:
     """Ensure client patches do not leak between tests."""

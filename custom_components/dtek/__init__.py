@@ -67,7 +67,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DtekConfigEntry) -> bool
     if portal == CABINET_PORTAL_NEW and dso != "dtek-dnem":
         raise ConfigEntryNotReady("New DTEK portal support is currently limited to Dnipro")
     client_class = DtekNewPortalClient if portal == CABINET_PORTAL_NEW else DtekApiClient
-    session = async_create_clientsession(hass, auto_cleanup=False)
+    session = async_create_clientsession(hass)
     client = client_class(
         session=session,
         base_url=SUPPORTED_DSOS.get(dso, {}).get("base_url", "https://www.dtek-dnem.com.ua"),

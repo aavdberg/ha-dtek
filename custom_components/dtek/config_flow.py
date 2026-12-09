@@ -266,6 +266,8 @@ class DtekConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> config_entries.ConfigFlowResult:
         """Prompt for new credentials without changing account identity."""
         if entry_data.get(CONF_CSRF_COOKIE):
+            if not entry_data.get(CONF_PHONE):
+                return await self.async_step_reauth_csrf()
             try:
                 dso = entry_data.get(CONF_DSO, DEFAULT_DSO)
                 await _validate_csrf_cookie(self.hass, SUPPORTED_DSOS[dso]["base_url"], entry_data[CONF_CSRF_COOKIE])
