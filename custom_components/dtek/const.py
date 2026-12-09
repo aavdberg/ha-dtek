@@ -19,6 +19,7 @@ CONF_PHONE: Final = "phone"
 CONF_PASSWORD: Final = "password"
 CONF_ACCOUNT: Final = "account"
 CONF_EIC: Final = "eic"
+CONF_CSRF_COOKIE: Final = "csrf_cookie"
 
 # Cabinet constants
 CABINET_BASE_URL: Final = "https://ok.dtek-dnem.com.ua"

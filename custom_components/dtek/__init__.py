@@ -8,7 +8,7 @@ from datetime import timedelta
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 from .api import DtekApiClient, DtekAuthError, DtekError, DtekRateLimitError
 from .api.new_portal import DtekNewPortalClient
@@ -18,6 +18,7 @@ from .const import (
     CONF_ACCOUNT,
     CONF_CABINET_PORTAL,
     CONF_CITY,
+    CONF_CSRF_COOKIE,
     CONF_DSO,
     CONF_EIC,
     CONF_GROUP,
@@ -67,9 +68,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: DtekConfigEntry) -> bool
         raise ConfigEntryNotReady("New DTEK portal support is currently limited to Dnipro")
     client_class = DtekNewPortalClient if portal == CABINET_PORTAL_NEW else DtekApiClient
     client = client_class(
-        session=async_get_clientsession(hass),
+        session=async_create_clientsession(hass),
         base_url=SUPPORTED_DSOS.get(dso, {}).get("base_url", "https://www.dtek-dnem.com.ua"),
         cabinet_base_url=cabinet_base_url_for_dso(dso),
+        csrf_cookie=entry.data.get(CONF_CSRF_COOKIE),
     )
     completed = False
     try:

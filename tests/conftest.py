@@ -136,6 +136,24 @@ def _install_homeassistant_stubs() -> None:
         return getattr(hass, "session", None)
 
     aiohttp_client.async_get_clientsession = async_get_clientsession
+    aiohttp_client.async_create_clientsession = async_get_clientsession
+
+    selector = _ensure_module("homeassistant.helpers.selector")
+
+    class TextSelectorConfig:
+        def __init__(self, multiline: bool = False, **kwargs: Any) -> None:
+            self.multiline = multiline
+
+    class TextSelector:
+        def __init__(self, config: Any = None) -> None:
+            self.config = config
+
+        def __call__(self, value: Any) -> Any:
+            return value
+
+    selector.TextSelectorConfig = TextSelectorConfig
+    selector.TextSelector = TextSelector
+    helpers.selector = selector
 
     update_coordinator = _ensure_module("homeassistant.helpers.update_coordinator")
 

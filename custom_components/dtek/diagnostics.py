@@ -21,6 +21,7 @@ REDACTED_ENTRY_KEYS: frozenset[str] = frozenset(
         "account",
         "eic",
         "house_number",
+        "csrf_cookie",
     }
 )
 

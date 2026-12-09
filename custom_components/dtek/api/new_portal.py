@@ -58,8 +58,9 @@ class DtekNewPortalClient(DtekApiClient):
         session: aiohttp.ClientSession,
         base_url: str = "https://www.dtek-dnem.com.ua",
         cabinet_base_url: str = "https://ok.dtek-dnem.com.ua",
+        csrf_cookie: str | None = None,
     ) -> None:
-        super().__init__(session=session, base_url=base_url, cabinet_base_url=cabinet_base_url)
+        super().__init__(session=session, base_url=base_url, cabinet_base_url=cabinet_base_url, csrf_cookie=csrf_cookie)
         self._portal_session: aiohttp.ClientSession | None = None
         self._auth_lock = asyncio.Lock()
         self._x_id_token: str | None = None

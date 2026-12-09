@@ -68,6 +68,7 @@ async def test_diagnostics_redacts_cabinet_credentials() -> None:
         "city": "м. Дніпро",
         "street": "вул. Центральна",
         "house_number": "1",
+        "csrf_cookie": "synthetic-cookie-value",
         "group": "GPV1.2",
     }
     entry.options = {}
@@ -84,11 +85,12 @@ async def test_diagnostics_redacts_cabinet_credentials() -> None:
     diagnostics = await async_get_config_entry_diagnostics(hass, entry)
     data = diagnostics["entry"]["data"]
 
-    for key in ("password", "phone", "account", "eic", "house_number"):
+    for key in ("password", "phone", "account", "eic", "house_number", "csrf_cookie"):
         assert data[key] == REDACTED, f"{key} leaked into diagnostics"
 
     assert "super-secret" not in str(diagnostics)
     assert "+380501112233" not in str(diagnostics)
+    assert "synthetic-cookie-value" not in str(diagnostics)
     # Non-sensitive context is preserved.
     assert data["city"] == "м. Дніпро"
     assert data["group"] == "GPV1.2"

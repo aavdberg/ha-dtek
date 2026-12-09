@@ -8,11 +8,14 @@ import json
 import logging
 import random
 import re
+import secrets
+import shlex
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import ceil
 from time import monotonic
 from typing import Any, Final, NoReturn
+from urllib.parse import unquote
 from weakref import WeakKeyDictionary
 from zoneinfo import ZoneInfo
 
@@ -51,6 +54,80 @@ from .models import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+CSRF_COOKIE_NAME: Final = "_csrf-dtek-dnem"
+_CSRF_COOKIE_TOKEN_PATTERN = re.compile(r'i:1;s:32:"([^"]{32})";')
+
+
+def extract_csrf_cookie(text: str) -> str | None:
+    """Extract only the DTEK CSRF cookie from cookie text or a copied cURL command."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+
+    candidates: list[str] = []
+    try:
+        parts = shlex.split(text)
+    except ValueError:
+        parts = text.split()
+
+    index = 0
+    while index < len(parts):
+        part = parts[index]
+        lower = part.lower()
+        if lower in ("-b", "--cookie") and index + 1 < len(parts):
+            candidates.append(parts[index + 1])
+            index += 2
+            continue
+        if lower in ("-h", "--header") and index + 1 < len(parts):
+            header = parts[index + 1]
+            if header.lower().startswith(("cookie:", "cookie ")):
+                candidates.append(header.split(":", 1)[-1].strip())
+            index += 2
+            continue
+        if lower.startswith("--cookie="):
+            candidates.append(part.split("=", 1)[1])
+        elif lower.startswith("-b") and len(part) > 2:
+            candidates.append(part[2:])
+        elif lower.startswith("-h") and len(part) > 2 and part[2:].lower().startswith("cookie:"):
+            candidates.append(part[2:].split(":", 1)[1].strip())
+        elif part.lower().startswith("cookie:"):
+            candidates.append(part.split(":", 1)[1].strip())
+        else:
+            candidates.append(part)
+        index += 1
+
+    for candidate in candidates:
+        if "=" not in candidate and csrf_token_from_cookie(candidate.strip()):
+            return candidate.strip()
+        for item in candidate.split(";"):
+            name, separator, value = item.strip().partition("=")
+            if separator and name.strip() == CSRF_COOKIE_NAME and value.strip():
+                return value.strip()
+    return None
+
+
+def csrf_token_from_cookie(value: str) -> str | None:
+    """Decode a Yii CSRF cookie and return its embedded 32-character token."""
+    if not isinstance(value, str):
+        return None
+    match = _CSRF_COOKIE_TOKEN_PATTERN.search(unquote(value))
+    if not match:
+        return None
+    try:
+        match.group(1).encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    return match.group(1)
+
+
+def mask_csrf_token(token: str) -> str:
+    """Create Yii2's URL-safe masked CSRF header value."""
+    token_bytes = token.encode("ascii")
+    if len(token_bytes) != 32:
+        raise ValueError("Yii CSRF token must contain exactly 32 ASCII bytes")
+    mask = secrets.token_bytes(32)
+    return base64.urlsafe_b64encode(mask + bytes(a ^ b for a, b in zip(mask, token_bytes, strict=True))).decode("ascii")
+
+
 _RESPONSE_SCHEMA_KEYS = frozenset(
     {
         "account",
@@ -529,11 +606,14 @@ class DtekApiClient:
         session: aiohttp.ClientSession,
         base_url: str = "https://www.dtek-dnem.com.ua",
         cabinet_base_url: str = "https://ok.dtek-dnem.com.ua",
+        csrf_cookie: str | None = None,
     ) -> None:
         """Initialize the DTEK API client."""
         self._session = session
         self._base_url = base_url.rstrip("/")
         self._cabinet_base_url = cabinet_base_url.rstrip("/")
+        self._csrf_cookie = csrf_cookie
+        self._csrf_cookie_token = csrf_token_from_cookie(csrf_cookie) if csrf_cookie else None
         self._csrf_token: str | None = None
         self._streets_cache: dict[str, list[str]] | None = None
         self._group_schedule: DtekGroupSchedule | None = None
@@ -544,6 +624,11 @@ class DtekApiClient:
     def base_url(self) -> str:
         """Return current base URL."""
         return self._base_url
+
+    @property
+    def has_csrf_cookie(self) -> bool:
+        """Return whether an explicit portal CSRF cookie is configured."""
+        return bool(self._csrf_cookie)
 
     def raise_if_portal_cooling_down(self) -> None:
         """Reject requests locally while this session's portal is cooling down."""
@@ -593,6 +678,10 @@ class DtekApiClient:
     async def async_ensure_csrf_token(self, force_refresh: bool = False, *, retry_challenge: bool = True) -> str:
         """Fetch the shutdowns page to obtain session cookies and CSRF token."""
         self.raise_if_portal_cooling_down()
+        if self._csrf_cookie:
+            if not self._csrf_cookie_token:
+                raise DtekCsrfError("Configured DTEK CSRF cookie is invalid")
+            return mask_csrf_token(self._csrf_cookie_token)
         if self._csrf_token and not force_refresh:
             return self._csrf_token
 
@@ -602,7 +691,6 @@ class DtekApiClient:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
         }
-
         try:
             async with self._session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 issued_cookies = bool(resp.cookies)
@@ -677,6 +765,8 @@ class DtekApiClient:
             "Referer": f"{self._base_url}{SHUTDOWNS_PATH}",
             "Accept": "application/json, text/javascript, */*; q=0.01",
         }
+        if self._csrf_cookie:
+            headers["Cookie"] = f"{CSRF_COOKIE_NAME}={self._csrf_cookie}"
 
         try:
             async with self._session.post(
@@ -700,6 +790,9 @@ class DtekApiClient:
                         "DTEK portal denied the request with HTTP 403; the portal or its WAF may be blocking "
                         "this connection"
                     )
+
+                if resp.status == 400 and self._csrf_cookie:
+                    raise DtekCsrfError("Configured DTEK CSRF cookie was rejected (HTTP 400)")
 
                 if resp.status in (401, 419):
                     # CSRF token might have expired, try refreshing once

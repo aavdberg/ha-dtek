@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -17,9 +18,12 @@ from custom_components.dtek.api.client import (
     PORTAL_BLOCK_COOLDOWN_SECONDS,
     DtekApiClient,
     _response_shape,
+    csrf_token_from_cookie,
     ensure_dtek_timezone,
+    extract_csrf_cookie,
     find_house_info,
     hourly_schedule_for_group,
+    mask_csrf_token,
     normalize_house_number,
     parse_cabinet_address,
     parse_group_schedule,
@@ -35,6 +39,66 @@ from custom_components.dtek.api.exceptions import (
     DtekResponseError,
 )
 from custom_components.dtek.api.models import DtekHouseInfo
+
+
+def _synthetic_csrf_cookie(token: str = "SyntheticToken0123456789abcdefgh") -> str:
+    """Build a URL-encoded Yii cookie with synthetic test data."""
+    from urllib.parse import quote
+
+    return quote(f'{"a" * 64}:a:2:{{i:0;s:15:"_csrf-dtek-dnem";i:1;s:32:"{token}";}}', safe="")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        lambda cookie: cookie,
+        lambda cookie: f"_csrf-dtek-dnem={cookie}",
+        lambda cookie: f"Cookie: other=x; _csrf-dtek-dnem={cookie}",
+        lambda cookie: f"curl 'https://example.invalid/ua/ajax' -H 'cookie: other=x; _csrf-dtek-dnem={cookie}'",
+    ],
+)
+def test_extract_csrf_cookie_supported_input_shapes(source: Any) -> None:
+    cookie = _synthetic_csrf_cookie()
+    assert extract_csrf_cookie(source(cookie)) == cookie
+
+
+@pytest.mark.parametrize("source", ["", "garbage", "session=abc", "curl --cookie other=abc"])
+def test_extract_csrf_cookie_rejects_garbage(source: str) -> None:
+    assert extract_csrf_cookie(source) is None
+
+
+def test_mask_csrf_token_round_trip() -> None:
+    token = "SyntheticToken0123456789abcdefgh"
+    masked = base64.urlsafe_b64decode(mask_csrf_token(token))
+    mask, encrypted = masked[:32], masked[32:]
+    assert bytes(a ^ b for a, b in zip(mask, encrypted, strict=True)).decode() == token
+
+
+def test_csrf_token_from_cookie() -> None:
+    cookie = _synthetic_csrf_cookie()
+    assert csrf_token_from_cookie(cookie) == "SyntheticToken0123456789abcdefgh"
+    assert csrf_token_from_cookie("not-a-cookie") is None
+
+
+@pytest.mark.asyncio
+async def test_cookie_client_posts_without_get_and_maps_http_400() -> None:
+    cookie = _synthetic_csrf_cookie()
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.cookie_jar = []
+    session.get = MagicMock()
+    session.post = MagicMock(return_value=MockResponse(status=200, json_data={"result": False}))
+    client = DtekApiClient(session=session, csrf_cookie=cookie)
+
+    await client.async_get_group_schedule()
+
+    session.get.assert_not_called()
+    headers = session.post.call_args.kwargs["headers"]
+    assert headers["Cookie"] == f"_csrf-dtek-dnem={cookie}"
+    assert len(base64.urlsafe_b64decode(headers["X-CSRF-Token"])) == 64
+
+    session.post.return_value = MockResponse(status=400)
+    with pytest.raises(DtekCsrfError):
+        await client.async_get_group_schedule()
 
 
 class MockResponse:

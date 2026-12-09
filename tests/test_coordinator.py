@@ -6,9 +6,10 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from homeassistant.exceptions import ConfigEntryAuthFailed
 
 from custom_components.dtek.api.client import DTEK_TIMEZONE, parse_group_schedule
-from custom_components.dtek.api.exceptions import DtekConnectionError, DtekError, DtekRateLimitError
+from custom_components.dtek.api.exceptions import DtekConnectionError, DtekCsrfError, DtekError, DtekRateLimitError
 from custom_components.dtek.api.models import (
     DtekAddressLookupResult,
     DtekCabinetProfile,
@@ -469,6 +470,19 @@ async def test_coordinator_raises_update_failed_on_generic_api_error() -> None:
     coordinator = DtekDataUpdateCoordinator(hass=hass, client=client, group="GPV1.2")
 
     with pytest.raises(UpdateFailed, match="DTEK API error"):
+        await coordinator._async_update_data()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_requests_reauth_for_rejected_configured_csrf_cookie() -> None:
+    client = MagicMock()
+    client.group_schedule = None
+    client.has_csrf_cookie = True
+    client.raise_if_portal_cooling_down = MagicMock()
+    client.async_get_schedule = AsyncMock(side_effect=DtekCsrfError("rejected"))
+    coordinator = DtekDataUpdateCoordinator(hass=MagicMock(), client=client, group="GPV1.2")
+
+    with pytest.raises(ConfigEntryAuthFailed):
         await coordinator._async_update_data()
 
 

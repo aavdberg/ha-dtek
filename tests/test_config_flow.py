@@ -48,6 +48,51 @@ def _make_cabinet_flow(user: object, profile: object) -> DtekConfigFlow:
     return flow
 
 
+@pytest.mark.asyncio
+async def test_address_flow_validates_and_stores_only_extracted_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    flow = DtekConfigFlow()
+    flow.hass = MagicMock()
+    flow.async_set_unique_id = AsyncMock()
+    flow._abort_if_unique_id_configured = MagicMock()
+    flow.async_create_entry = lambda **kwargs: {"type": "create_entry", **kwargs}
+    flow._dso = "dtek-dnem"
+    cookie = "synthetic-url-encoded-cookie"
+    monkeypatch.setattr("custom_components.dtek.config_flow._validate_csrf_cookie", AsyncMock(return_value=cookie))
+    lookup = DtekAddressLookupResult(
+        result=True,
+        houses={"1": DtekHouseInfo(house_num="1", group="GPV1.2")},
+    )
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock(return_value=lookup)
+    monkeypatch.setattr("custom_components.dtek.config_flow.DtekApiClient", MagicMock(return_value=client))
+    monkeypatch.setattr("custom_components.dtek.config_flow.async_get_clientsession", lambda hass: object())
+    monkeypatch.setattr("custom_components.dtek.config_flow.async_create_clientsession", lambda hass: object())
+
+    result = await flow.async_step_address(
+        {"city": "Synthetic City", "street": "Synthetic Street", "house_number": "1", "csrf_cookie": "curl text"}
+    )
+
+    assert result["type"] == "create_entry"
+    assert result["data"]["csrf_cookie"] == cookie
+    assert "curl text" not in str(result["data"])
+    client.async_get_home_numbers.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_manual_flow_rejects_invalid_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    flow = DtekConfigFlow()
+    flow.hass = MagicMock()
+    flow._dso = "dtek-dnem"
+    monkeypatch.setattr(
+        "custom_components.dtek.config_flow._validate_csrf_cookie",
+        AsyncMock(side_effect=DtekCsrfError("invalid")),
+    )
+
+    result = await flow.async_step_manual_group({"group": "GPV1.2", "csrf_cookie": "invalid"})
+
+    assert result["errors"] == {"base": "invalid_csrf_cookie"}
+
+
 @pytest.fixture(autouse=True)
 def _stop_patches() -> object:
     """Ensure client patches do not leak between tests."""

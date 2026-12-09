@@ -16,6 +16,7 @@ from .api import (
     DtekAuthError,
     DtekCabinetProfile,
     DtekConnectionError,
+    DtekCsrfError,
     DtekError,
     DtekOutageEvent,
     DtekRateLimitError,
@@ -160,6 +161,10 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
         outage_data_available = True
         try:
             flags, events = await self._async_fetch_outages(profile)
+        except DtekCsrfError as err:
+            if self.client.has_csrf_cookie:
+                raise ConfigEntryAuthFailed("DTEK portal rejected the saved CSRF cookie; please reconnect") from err
+            raise UpdateFailed(f"DTEK API error: {err}") from err
         except DtekError as err:
             if not self._cabinet_refresh_succeeded:
                 if isinstance(err, DtekRateLimitError):
