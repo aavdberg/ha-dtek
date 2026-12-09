@@ -109,6 +109,9 @@
       "group": {
         "name": "Stroomgroep"
       },
+      "schedule_updated": {
+        "name": "Schema bijgewerkt"
+      },
       "balance": {
         "name": "Accountsaldo"
       },

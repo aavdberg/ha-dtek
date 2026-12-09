@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from custom_components.dtek.api.client import DTEK_TIMEZONE
+from custom_components.dtek.api.client import DTEK_TIMEZONE, parse_group_schedule
 from custom_components.dtek.api.exceptions import DtekConnectionError, DtekError, DtekRateLimitError
 from custom_components.dtek.api.models import (
     DtekAddressLookupResult,
@@ -631,3 +631,23 @@ async def test_coordinator_matches_house_despite_format_difference() -> None:
     assert len(state.events) == 1
     assert state.events[0].outage_type == "planned"
     assert state.group == "GPV1.2"
+
+
+@pytest.mark.asyncio
+async def test_coordinator_exposes_schedule_version_and_table() -> None:
+    """The queue schedule version and hourly table reach the state."""
+    schedule = parse_group_schedule(
+        {
+            "result": True,
+            "fact": {"update": "08.12.2026 21:52", "data": {"1796767200": {"GPV1.2": {"1": "no", "2": "yes"}}}},
+        }
+    )
+    client = MagicMock()
+    client.async_get_schedule = AsyncMock(return_value=[])
+    client.group_schedule = schedule
+    coordinator = DtekDataUpdateCoordinator(hass=MagicMock(), client=client, group="GPV1.2")
+
+    state = await coordinator._async_update_data()
+
+    assert state.schedule_updated == datetime(2026, 12, 8, 21, 52, tzinfo=DTEK_TIMEZONE)
+    assert state.hourly_schedule == {"2026-12-09": {"00:00": "no", "01:00": "yes"}}

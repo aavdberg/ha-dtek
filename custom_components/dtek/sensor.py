@@ -30,6 +30,7 @@ class DtekSensorEntityDescription(SensorEntityDescription):
     """Class describing DTEK sensor entities."""
 
     value_fn: Callable[[DtekState], Any]
+    attributes_fn: Callable[[DtekState], dict[str, Any] | None] | None = None
 
 
 SENSOR_DESCRIPTIONS: tuple[DtekSensorEntityDescription, ...] = (
@@ -56,6 +57,14 @@ SENSOR_DESCRIPTIONS: tuple[DtekSensorEntityDescription, ...] = (
             if state.current_outage
             else (state.next_outage.description if state.next_outage else OUTAGE_TYPE_NONE)
         ),
+    ),
+    DtekSensorEntityDescription(
+        key="schedule_updated",
+        translation_key="schedule_updated",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        icon="mdi:calendar-clock",
+        value_fn=lambda state: state.schedule_updated,
+        attributes_fn=lambda state: {"hourly_schedule": state.hourly_schedule},
     ),
     DtekSensorEntityDescription(
         key="group",
@@ -237,3 +246,10 @@ class DtekSensor(CoordinatorEntity[DtekDataUpdateCoordinator], SensorEntity):
         if not self.available:
             return None
         return self.entity_description.value_fn(self.coordinator.data)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return extra attributes, such as the hourly queue table."""
+        if self.entity_description.attributes_fn is None or not self.available:
+            return None
+        return self.entity_description.attributes_fn(self.coordinator.data)

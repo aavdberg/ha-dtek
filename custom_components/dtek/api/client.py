@@ -9,7 +9,7 @@ import logging
 import random
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import ceil
 from time import monotonic
 from typing import Any, Final, NoReturn
@@ -18,14 +18,11 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 
-from ..const import OUTAGE_TYPE_EMERGENCY, OUTAGE_TYPE_PLANNED
+from ..const import OUTAGE_TYPE_EMERGENCY, OUTAGE_TYPE_PLANNED, OUTAGE_TYPE_SCHEDULE
 from .endpoints import (
     AJAX_PATH,
-    METHOD_GET_CURRENT_SCHEDULE,
-    METHOD_GET_FACT,
+    METHOD_CHECK_DISCON_UPDATE,
     METHOD_GET_HOME_NUM,
-    METHOD_GET_PLAN,
-    METHOD_GET_SCHEDULE,
     METHOD_GET_STREETS,
     PATH_CABINET_AUTH_PERSON,
     PATH_CABINET_BALANCE,
@@ -48,6 +45,7 @@ from .models import (
     DtekAddressLookupResult,
     DtekCabinetProfile,
     DtekCabinetUser,
+    DtekGroupSchedule,
     DtekHouseInfo,
     DtekOutageEvent,
 )
@@ -139,6 +137,10 @@ def _value_type(value: Any) -> str:
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 )
+# The public shutdowns portal sits behind Incapsula, which rejects a client that
+# claims to be Chrome but never runs the JS challenge. An honest identifier gets
+# a 403 with fresh visid/incap_ses cookies once, and the retried request passes.
+PORTAL_USER_AGENT: Final = "ha-dtek (Home Assistant custom integration)"
 MAX_RETRIES = 3
 INITIAL_BACKOFF = 1.0
 PORTAL_BLOCK_COOLDOWN_SECONDS: Final = 15 * 60
@@ -412,48 +414,110 @@ def _dedupe_events(events: list[DtekOutageEvent]) -> list[DtekOutageEvent]:
     return unique
 
 
-def _parse_schedule_payload(data: dict[str, Any], group: str | None) -> list[DtekOutageEvent]:
-    """Extract outage windows from a legacy schedule response.
+# checkDisconUpdate reports its version as "DD.MM.YYYY HH:MM" and the page sends
+# the last value it saw back as `update`. Any older value returns the full payload.
+SCHEDULE_UPDATE_FORMAT: Final = "%d.%m.%Y %H:%M"
+SCHEDULE_INITIAL_UPDATE: Final = "01.01.2000 00:00"
 
-    The retired methods were never observed returning data, so this stays
-    deliberately tolerant: anything that does not look like a start/end pair is
-    skipped rather than raising.
-    """
+# Minutes without power inside an hour slot, per status code. "maybe", "mfirst"
+# and "msecond" only appear in the weekly probable schedule (`preset`) and are
+# not confirmed outages, so they are deliberately absent.
+SCHEDULE_OFF_MINUTES: Final[dict[str, tuple[int, int]]] = {
+    "no": (0, 60),
+    "first": (0, 30),
+    "second": (30, 60),
+}
+SCHEDULE_OUTAGE_DESCRIPTION: Final = "Відключення за графіком"
+
+
+def _group_key(group: str) -> str:
+    """Map "GPV1.2", "ГПВ1.2" or "1.2" to the portal's "GPV1.2" key."""
+    normalized = normalize_group(group)
+    return normalized if normalized.startswith("GPV") else f"GPV{normalized}"
+
+
+def parse_group_schedule(data: dict[str, Any]) -> DtekGroupSchedule | None:
+    """Parse a checkDisconUpdate payload, returning None when it has no schedule."""
+    fact = data.get("fact")
+    if not isinstance(fact, dict):
+        return None
+    update = str(fact.get("update") or "").strip()
+    try:
+        updated_at: datetime | None = datetime.strptime(update, SCHEDULE_UPDATE_FORMAT).replace(tzinfo=DTEK_TIMEZONE)
+    except ValueError:
+        updated_at = None
+
+    days: dict[datetime, dict[str, dict[int, str]]] = {}
+    raw_days = fact.get("data")
+    if isinstance(raw_days, dict):
+        for day_ts, groups in raw_days.items():
+            if not isinstance(groups, dict):
+                continue
+            try:
+                day = datetime.fromtimestamp(int(day_ts), DTEK_TIMEZONE)
+            except (TypeError, ValueError, OverflowError):
+                _LOGGER.debug("Ignoring DTEK schedule day with invalid timestamp: %s", day_ts)
+                continue
+            parsed_groups: dict[str, dict[int, str]] = {}
+            for group, hours in groups.items():
+                if not isinstance(hours, dict):
+                    continue
+                slots: dict[int, str] = {}
+                for hour, status in hours.items():
+                    try:
+                        slots[int(hour)] = str(status)
+                    except (TypeError, ValueError):
+                        continue
+                parsed_groups[str(group)] = slots
+            days[day] = parsed_groups
+
+    return DtekGroupSchedule(update=update, updated_at=updated_at, days=days)
+
+
+def hourly_schedule_for_group(schedule: DtekGroupSchedule, group: str) -> dict[str, dict[str, str]]:
+    """Return {ISO date: {"HH:MM": status}} for one queue, as shown in the portal table."""
+    key = _group_key(group)
+    table: dict[str, dict[str, str]] = {}
+    for day in sorted(schedule.days):
+        hours = schedule.days[day].get(key)
+        if hours:
+            table[day.date().isoformat()] = {f"{hour - 1:02d}:00": hours[hour] for hour in sorted(hours)}
+    return table
+
+
+def schedule_events_for_group(schedule: DtekGroupSchedule, group: str) -> list[DtekOutageEvent]:
+    """Turn the hourly slots of one queue into merged outage windows."""
+    key = _group_key(group)
     events: list[DtekOutageEvent] = []
-
-    candidates: list[Any] = []
-    for key in ("data", "fact", "preset", "schedule", "plan"):
-        value = data.get(key)
-        if isinstance(value, list):
-            candidates.extend(value)
-        elif isinstance(value, dict):
-            nested = value.get("data")
-            candidates.extend(nested if isinstance(nested, list) else value.values())
-
-    for item in candidates:
-        if not isinstance(item, dict):
+    for day in sorted(schedule.days):
+        hours = schedule.days[day].get(key)
+        if not hours:
             continue
-        start = _parse_house_datetime(str(item.get("start_date") or item.get("start") or ""))
-        end = _parse_house_datetime(str(item.get("end_date") or item.get("end") or ""))
-        if start is None or end is None or end <= start:
-            continue
-        outage_type = OUTAGE_TYPE_CODES.get(str(item.get("type", "")).strip())
-        if outage_type is None:
-            _LOGGER.debug("Ignoring DTEK schedule entry with unknown type: %s", item.get("type"))
-            continue
-        description = str(item.get("sub_type") or "").strip()
-        if not description and outage_type == OUTAGE_TYPE_PLANNED:
-            description = PLANNED_WORKS_DESCRIPTION
-        events.append(
-            DtekOutageEvent(
-                start=start,
-                end=end,
-                outage_type=outage_type,
-                description=description,
-                group=group,
+        for hour in sorted(hours):
+            off = SCHEDULE_OFF_MINUTES.get(hours[hour])
+            if off is None or not 1 <= hour <= 24:
+                continue
+            slot = day + timedelta(hours=hour - 1)
+            start = slot + timedelta(minutes=off[0])
+            end = slot + timedelta(minutes=off[1])
+            if events and events[-1].end == start:
+                events[-1] = DtekOutageEvent(
+                    start=events[-1].start,
+                    end=end,
+                    outage_type=OUTAGE_TYPE_SCHEDULE,
+                    description=SCHEDULE_OUTAGE_DESCRIPTION,
+                    group=key,
+                )
+                continue
+            events.append(
+                DtekOutageEvent(
+                    start=start,
+                    end=end,
+                    outage_type=OUTAGE_TYPE_SCHEDULE,
+                    description=SCHEDULE_OUTAGE_DESCRIPTION,
+                    group=key,
+                )
             )
-        )
-
     return events
 
 
@@ -472,6 +536,7 @@ class DtekApiClient:
         self._cabinet_base_url = cabinet_base_url.rstrip("/")
         self._csrf_token: str | None = None
         self._streets_cache: dict[str, list[str]] | None = None
+        self._group_schedule: DtekGroupSchedule | None = None
         self._cabinet_token: str | None = None
         self._portal_cooldowns = _PORTAL_COOLDOWNS.setdefault(session, {})
 
@@ -500,12 +565,16 @@ class DtekApiClient:
         _LOGGER.warning("%s; pausing portal requests for 15 minutes", reason)
         raise DtekRateLimitError(f"{reason}; portal requests paused for 15 minutes")
 
-    def _check_portal_challenge(self, text: str) -> None:
-        if (
+    @staticmethod
+    def _is_portal_challenge(text: str) -> bool:
+        return bool(
             INCAPSULA_RESOURCE_PATTERN.search(text)
             and not CSRF_META_PATTERN.search(text)
             and not CSRF_JS_PATTERN.search(text)
-        ):
+        )
+
+    def _check_portal_challenge(self, text: str) -> None:
+        if self._is_portal_challenge(text):
             self._raise_portal_blocked("DTEK portal returned an Incapsula security page instead of portal data")
 
     def _cabinet_headers(self, token: str | None = None) -> dict[str, str]:
@@ -521,7 +590,7 @@ class DtekApiClient:
             headers["Authorization"] = f"Bearer {token}"
         return headers
 
-    async def async_ensure_csrf_token(self, force_refresh: bool = False) -> str:
+    async def async_ensure_csrf_token(self, force_refresh: bool = False, *, retry_challenge: bool = True) -> str:
         """Fetch the shutdowns page to obtain session cookies and CSRF token."""
         self.raise_if_portal_cooling_down()
         if self._csrf_token and not force_refresh:
@@ -529,15 +598,19 @@ class DtekApiClient:
 
         url = f"{self._base_url}{SHUTDOWNS_PATH}"
         headers = {
-            "User-Agent": DEFAULT_USER_AGENT,
+            "User-Agent": PORTAL_USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
         }
 
         try:
             async with self._session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                issued_cookies = bool(resp.cookies)
                 if resp.status == 429:
                     self._raise_portal_blocked("DTEK portal rate limit / WAF response (HTTP 429)")
+                if resp.status == 403 and retry_challenge and issued_cookies:
+                    _LOGGER.debug("DTEK portal answered 403 with new cookies; retrying once")
+                    return await self.async_ensure_csrf_token(force_refresh=True, retry_challenge=False)
                 if resp.status == 403:
                     self._raise_portal_blocked(
                         "DTEK portal denied the request with HTTP 403; the portal or its WAF may be blocking "
@@ -551,6 +624,11 @@ class DtekApiClient:
             raise DtekConnectionError(f"Connection error while fetching DTEK portal: {err}") from err
 
         self.raise_if_portal_cooling_down()
+        if retry_challenge and issued_cookies and self._is_portal_challenge(text):
+            # First contact gets the Incapsula stub plus visid/incap_ses cookies;
+            # with those cookies the same request returns the real page.
+            _LOGGER.debug("DTEK portal answered with an Incapsula stub and new cookies; retrying once")
+            return await self.async_ensure_csrf_token(force_refresh=True, retry_challenge=False)
         self._check_portal_challenge(text)
 
         # Extract CSRF token
@@ -592,7 +670,7 @@ class DtekApiClient:
 
         url = f"{self._base_url}{AJAX_PATH}"
         headers = {
-            "User-Agent": DEFAULT_USER_AGENT,
+            "User-Agent": PORTAL_USER_AGENT,
             "X-Requested-With": "XMLHttpRequest",
             "X-CSRF-Token": csrf_token,
             "Origin": self._base_url,
@@ -609,6 +687,13 @@ class DtekApiClient:
             ) as resp:
                 if resp.status == 429:
                     self._raise_portal_blocked("DTEK portal rate limit / WAF response (HTTP 429)")
+
+                if resp.status == 403 and retry_count == 0 and resp.cookies:
+                    # Incapsula answers a client it has not seen yet with 403 and
+                    # issues visid_incap_*/incap_ses_* cookies. The session keeps
+                    # them, and the same request then reaches the portal.
+                    _LOGGER.debug("DTEK portal answered 403 with new cookies; retrying once")
+                    return await self._async_post_ajax(data, retry_count + 1)
 
                 if resp.status == 403:
                     self._raise_portal_blocked(
@@ -752,48 +837,37 @@ class DtekApiClient:
 
         return lookup_result
 
-    async def async_get_schedule(
-        self,
-        group: str | None = None,
-        city: str | None = None,
-        street: str | None = None,
-        house: str | None = None,
-    ) -> list[DtekOutageEvent]:
-        """Query legacy schedule methods for a group or address.
+    @property
+    def group_schedule(self) -> DtekGroupSchedule | None:
+        """Return the last queue schedule received from the portal."""
+        return self._group_schedule
 
-        These AJAX methods have been retired on the Dnipro portal, which now
-        answers "Unknown method!", so this is strictly best-effort for regions
-        that may still serve them. The authoritative source of outage windows
-        is the per-house payload of getHomeNum, parsed by parse_house_outage.
+    async def async_get_group_schedule(self) -> DtekGroupSchedule | None:
+        """Return the queue schedule, asking the portal only for changes.
+
+        Mirrors the shutdowns page, which polls checkDisconUpdate with the
+        version it already has and only receives a payload when it changed.
         """
-        events: list[DtekOutageEvent] = []
+        since = self._group_schedule.update if self._group_schedule else SCHEDULE_INITIAL_UPDATE
+        data = await self._async_post_ajax({"method": METHOD_CHECK_DISCON_UPDATE, "update": since})
+        if not isinstance(data, dict):
+            raise DtekResponseError("Unexpected checkDisconUpdate response")
 
-        for method in (METHOD_GET_PLAN, METHOD_GET_SCHEDULE, METHOD_GET_CURRENT_SCHEDULE, METHOD_GET_FACT):
-            payload: dict[str, Any] = {"method": method}
-            if group:
-                payload["group"] = group
-            if city:
-                payload["city"] = city
-            if street:
-                payload["street"] = street
-            if house:
-                payload["house"] = house
+        if data.get("result") and (schedule := parse_group_schedule(data)) is not None:
+            self._group_schedule = schedule
+        elif data.get("error"):
+            # Regions without the method answer {"result": false, "error": [...]}.
+            _LOGGER.debug("checkDisconUpdate is not available: %s", data.get("error"))
+        return self._group_schedule
 
-            try:
-                data = await self._async_post_ajax(payload)
-            except (DtekConnectionError, DtekCsrfError, DtekRateLimitError):
-                raise
-            except Exception as err:
-                _LOGGER.debug("Method %s not supported or returned error: %s", method, err)
-                continue
-
-            if not isinstance(data, dict) or not data.get("result"):
-                _LOGGER.debug("Method %s returned no usable payload: %s", method, str(data)[:200])
-                continue
-
-            events.extend(_parse_schedule_payload(data, group))
-
-        return _dedupe_events(events)
+    async def async_get_schedule(self, group: str | None = None) -> list[DtekOutageEvent]:
+        """Return the scheduled outage windows of a queue group."""
+        if not group:
+            return []
+        schedule = await self.async_get_group_schedule()
+        if schedule is None:
+            return []
+        return schedule_events_for_group(schedule, group)
 
     async def async_cabinet_authenticate(
         self,

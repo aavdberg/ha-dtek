@@ -109,6 +109,9 @@
       "group": {
         "name": "Queue group"
       },
+      "schedule_updated": {
+        "name": "Schedule updated"
+      },
       "balance": {
         "name": "Account balance"
       },

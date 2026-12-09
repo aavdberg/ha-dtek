@@ -19,9 +19,12 @@ from custom_components.dtek.api.client import (
     _response_shape,
     ensure_dtek_timezone,
     find_house_info,
+    hourly_schedule_for_group,
     normalize_house_number,
     parse_cabinet_address,
+    parse_group_schedule,
     parse_house_outage,
+    schedule_events_for_group,
 )
 from custom_components.dtek.api.exceptions import (
     DtekAddressNotFoundError,
@@ -37,8 +40,11 @@ from custom_components.dtek.api.models import DtekHouseInfo
 class MockResponse:
     """Mock for aiohttp response."""
 
-    def __init__(self, status: int, text_data: str = "", json_data: Any = None) -> None:
+    def __init__(
+        self, status: int, text_data: str = "", json_data: Any = None, cookies: dict[str, Any] | None = None
+    ) -> None:
         self.status = status
+        self.cookies = cookies or {}
         self._text_data = text_data
         self._json_data = json_data
 
@@ -906,7 +912,7 @@ def test_ensure_dtek_timezone_leaves_aware_values_untouched() -> None:
 
 @pytest.mark.asyncio
 async def test_get_schedule_returns_empty_on_unknown_method() -> None:
-    """Retired AJAX methods answer 'Unknown method!' and yield no events."""
+    """A region without checkDisconUpdate answers 'Unknown method!' and yields no events."""
     session = MagicMock(spec=aiohttp.ClientSession)
     session.cookie_jar = []
     session.post = MagicMock(
@@ -919,57 +925,183 @@ async def test_get_schedule_returns_empty_on_unknown_method() -> None:
     assert await client.async_get_schedule(group="GPV1.2") == []
 
 
+# Kyiv midnight of 2026-12-09 (UTC+2).
+SCHEDULE_DAY_TS = 1796767200
+
+
+def _schedule_payload(update: str = "08.12.2026 21:52") -> dict[str, Any]:
+    hours = {str(hour): "yes" for hour in range(1, 25)}
+    hours.update({"1": "no", "2": "first", "5": "second", "6": "no", "10": "maybe", "11": "mfirst"})
+    return {
+        "result": True,
+        "fact": {
+            "data": {str(SCHEDULE_DAY_TS): {"GPV1.2": hours, "GPV2.1": {"1": "yes"}}},
+            "update": update,
+            "today": SCHEDULE_DAY_TS,
+        },
+        "preset": {"data": {}},
+    }
+
+
+def test_parse_group_schedule_reads_days_and_version() -> None:
+    """The fact block becomes Kyiv-midnight days with integer hour slots."""
+    schedule = parse_group_schedule(_schedule_payload())
+
+    assert schedule is not None
+    assert schedule.update == "08.12.2026 21:52"
+    assert schedule.updated_at == datetime(2026, 12, 8, 21, 52, tzinfo=DTEK_TIMEZONE)
+    day = datetime(2026, 12, 9, tzinfo=DTEK_TIMEZONE)
+    assert list(schedule.days) == [day]
+    assert schedule.days[day]["GPV1.2"][2] == "first"
+
+
+def test_parse_group_schedule_without_fact_is_none() -> None:
+    """A response without a fact block carries no schedule."""
+    assert parse_group_schedule({"result": True}) is None
+
+
+def test_schedule_events_merge_adjacent_slots_and_skip_probable() -> None:
+    """Full and half-hour slots merge into windows; "maybe" slots are not outages."""
+    schedule = parse_group_schedule(_schedule_payload())
+    assert schedule is not None
+
+    events = schedule_events_for_group(schedule, "ГПВ1.2")
+
+    def at(hour: int, minute: int = 0) -> datetime:
+        return datetime(2026, 12, 9, hour, minute, tzinfo=DTEK_TIMEZONE)
+
+    assert [(e.start, e.end) for e in events] == [(at(0), at(1, 30)), (at(4, 30), at(6))]
+    assert {e.outage_type for e in events} == {"stabilization_schedule"}
+    assert {e.group for e in events} == {"GPV1.2"}
+    assert schedule_events_for_group(schedule, "1.2") == events
+    assert schedule_events_for_group(schedule, "GPV2.1") == []
+
+
+def test_hourly_schedule_for_group_keys_slots_by_start_time() -> None:
+    """The table mirrors the portal grid: one row per day, slots keyed by start time."""
+    schedule = parse_group_schedule(_schedule_payload())
+    assert schedule is not None
+
+    table = hourly_schedule_for_group(schedule, "GPV1.2")
+
+    assert list(table) == ["2026-12-09"]
+    assert len(table["2026-12-09"]) == 24
+    assert table["2026-12-09"]["00:00"] == "no"
+    assert table["2026-12-09"]["01:00"] == "first"
+    assert table["2026-12-09"]["23:00"] == "yes"
+    assert hourly_schedule_for_group(schedule, "GPV9.9") == {}
+
+
 @pytest.mark.asyncio
-async def test_get_schedule_parses_payload_when_served() -> None:
-    """A region that still serves a schedule payload is parsed, not discarded."""
+async def test_get_schedule_polls_only_for_changes() -> None:
+    """The first poll asks for everything; later polls send the known version."""
     session = MagicMock(spec=aiohttp.ClientSession)
     session.cookie_jar = []
-    payload = {
-        "result": True,
-        "data": [
-            {
-                "type": "1",
-                "sub_type": "",
-                "start_date": "10:00 24.09.2026",
-                "end_date": "17:00 24.09.2026",
-            }
-        ],
-    }
-    session.post = MagicMock(return_value=MockResponse(status=200, json_data=payload))
+    session.post = MagicMock(
+        side_effect=[
+            MockResponse(status=200, json_data=_schedule_payload()),
+            MockResponse(status=200, json_data={"result": False}),
+        ]
+    )
+    client = DtekApiClient(session=session)
+    client._csrf_token = "token"
 
+    first = await client.async_get_schedule(group="GPV1.2")
+    second = await client.async_get_schedule(group="GPV1.2")
+
+    assert len(first) == 2
+    assert second == first
+    sent = [call.kwargs["data"] for call in session.post.call_args_list]
+    assert sent[0] == {"method": "checkDisconUpdate", "update": "01.01.2000 00:00"}
+    assert sent[1] == {"method": "checkDisconUpdate", "update": "08.12.2026 21:52"}
+    assert client.group_schedule is not None
+
+
+@pytest.mark.asyncio
+async def test_ajax_retries_once_after_incapsula_issues_cookies() -> None:
+    """A first-contact 403 that sets Incapsula cookies is retried, not treated as a block."""
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.cookie_jar = []
+    session.post = MagicMock(
+        side_effect=[
+            MockResponse(status=403, text_data="<html></html>", cookies={"visid_incap_1": "x"}),
+            MockResponse(status=200, json_data=_schedule_payload()),
+        ]
+    )
     client = DtekApiClient(session=session)
     client._csrf_token = "token"
 
     events = await client.async_get_schedule(group="GPV1.2")
 
-    # The same window is reported by all four methods, so it must be deduped.
-    assert len(events) == 1
-    assert events[0].outage_type == "planned"
-    assert events[0].start == datetime(2026, 9, 24, 10, 0, tzinfo=DTEK_TIMEZONE)
+    assert len(events) == 2
+    assert session.post.call_count == 2
+    client.raise_if_portal_cooling_down()
 
 
 @pytest.mark.asyncio
-async def test_get_schedule_skips_entries_with_unknown_type() -> None:
-    """Schedule entries carrying an undocumented type code are dropped."""
+async def test_ajax_403_after_retry_pauses_portal() -> None:
+    """A 403 that persists after the cookie retry still pauses the portal."""
     session = MagicMock(spec=aiohttp.ClientSession)
     session.cookie_jar = []
-    payload = {
-        "result": True,
-        "data": [
-            {
-                "type": "9",
-                "sub_type": "",
-                "start_date": "10:00 24.09.2026",
-                "end_date": "17:00 24.09.2026",
-            }
-        ],
-    }
-    session.post = MagicMock(return_value=MockResponse(status=200, json_data=payload))
-
+    session.post = MagicMock(
+        side_effect=[
+            MockResponse(status=403, cookies={"visid_incap_1": "x"}),
+            MockResponse(status=403, cookies={"incap_ses_1": "y"}),
+        ]
+    )
     client = DtekApiClient(session=session)
     client._csrf_token = "token"
 
-    assert await client.async_get_schedule(group="GPV1.2") == []
+    with pytest.raises(DtekRateLimitError, match="15 minutes"):
+        await client.async_get_schedule(group="GPV1.2")
+    assert session.post.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_csrf_retries_once_after_incapsula_stub_with_cookies(mock_html_with_csrf: str) -> None:
+    """The Incapsula stub on first contact is retried once with the cookies it issued."""
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.cookie_jar = []
+    stub = '<html><script src="/_Incapsula_Resource?SWJIYLWA=1"></script></html>'
+    session.get = MagicMock(
+        side_effect=[
+            MockResponse(status=200, text_data=stub, cookies={"visid_incap_1": "x"}),
+            MockResponse(status=200, text_data=mock_html_with_csrf),
+        ]
+    )
+    client = DtekApiClient(session=session)
+
+    assert await client.async_ensure_csrf_token()
+    assert session.get.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_csrf_stub_after_retry_pauses_portal() -> None:
+    """A stub that persists after the cookie retry still pauses the portal."""
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.cookie_jar = []
+    stub = '<html><script src="/_Incapsula_Resource?SWJIYLWA=1"></script></html>'
+    session.get = MagicMock(
+        side_effect=[
+            MockResponse(status=200, text_data=stub, cookies={"visid_incap_1": "x"}),
+            MockResponse(status=200, text_data=stub, cookies={"incap_ses_1": "y"}),
+        ]
+    )
+    client = DtekApiClient(session=session)
+
+    with pytest.raises(DtekRateLimitError, match="15 minutes"):
+        await client.async_ensure_csrf_token()
+    assert session.get.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_get_schedule_without_group_skips_request() -> None:
+    """Address entries without a known queue do not poll the schedule."""
+    session = MagicMock(spec=aiohttp.ClientSession)
+    client = DtekApiClient(session=session)
+
+    assert await client.async_get_schedule(group=None) == []
+    session.post.assert_not_called()
 
 
 def test_normalize_house_number_folds_separators_and_lookalikes() -> None:

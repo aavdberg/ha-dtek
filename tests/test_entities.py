@@ -98,6 +98,9 @@ def test_dtek_sensors() -> None:
     assert sensors["next_outage"].native_value == next_outage.start
     assert sensors["restore_time"].native_value is None
     assert sensors["outage_reason"].native_value == "Substation maintenance"
+    assert sensors["schedule_updated"].native_value is None
+    assert sensors["schedule_updated"].extra_state_attributes == {"hourly_schedule": {}}
+    assert sensors["group"].extra_state_attributes is None
     # Cabinet-only entities are not part of the base set.
     assert "balance" not in sensors
     assert "customer_name" not in sensors

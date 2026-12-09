@@ -7,8 +7,11 @@ from .client import (
     DtekApiClient,
     ensure_dtek_timezone,
     find_house_info,
+    hourly_schedule_for_group,
     normalize_house_number,
+    parse_group_schedule,
     parse_house_outage,
+    schedule_events_for_group,
 )
 from .exceptions import (
     DtekAddressNotFoundError,
@@ -23,6 +26,7 @@ from .models import (
     DtekAddressLookupResult,
     DtekCabinetProfile,
     DtekCabinetUser,
+    DtekGroupSchedule,
     DtekHouseInfo,
     DtekOutageEvent,
     DtekState,
@@ -39,6 +43,7 @@ __all__ = [
     "DtekConnectionError",
     "DtekCsrfError",
     "DtekError",
+    "DtekGroupSchedule",
     "DtekHouseInfo",
     "DtekOutageEvent",
     "DtekRateLimitError",
@@ -46,6 +51,9 @@ __all__ = [
     "DtekState",
     "ensure_dtek_timezone",
     "find_house_info",
+    "hourly_schedule_for_group",
     "normalize_house_number",
+    "parse_group_schedule",
     "parse_house_outage",
+    "schedule_events_for_group",
 ]

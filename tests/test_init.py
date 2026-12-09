@@ -55,6 +55,7 @@ async def test_setup_retries_skip_all_requests_during_portal_cooldown() -> None:
     session = MagicMock(spec=aiohttp.ClientSession)
     response = MagicMock()
     response.status = 403
+    response.cookies = {}
     response.__aenter__.return_value = response
     session.get.return_value = response
     with pytest.raises(DtekRateLimitError):

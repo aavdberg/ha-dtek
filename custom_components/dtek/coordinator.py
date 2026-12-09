@@ -22,6 +22,7 @@ from .api import (
     DtekState,
     ensure_dtek_timezone,
     find_house_info,
+    hourly_schedule_for_group,
     parse_house_outage,
 )
 from .const import CABINET_DEFAULT_SITE, DEFAULT_SCAN_INTERVAL
@@ -170,6 +171,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
             outage_data_available = False
             flags, events = {}, []
 
+        schedule = self.client.group_schedule if outage_data_available else None
         now = datetime.now(DTEK_TIMEZONE)
         current_outage = None
         next_outage = None
@@ -205,6 +207,8 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
             object_type=profile.object_type if profile else None,
             cabinet_authenticated=bool(self.cabinet_token),
             outage_data_available=outage_data_available,
+            schedule_updated=schedule.updated_at if schedule else None,
+            hourly_schedule=hourly_schedule_for_group(schedule, self.group) if schedule else {},
         )
 
     async def _async_fetch_outages(
@@ -238,10 +242,5 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
             else:
                 _LOGGER.debug("Configured house not present in DTEK address list")
 
-        events = await self.client.async_get_schedule(
-            group=self.group,
-            city=self.city,
-            street=self.street,
-            house=self.house_number,
-        )
+        events = await self.client.async_get_schedule(group=self.group)
         return flags, _merge_events(house_events, events)

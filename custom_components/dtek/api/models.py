@@ -53,6 +53,20 @@ class DtekOutageEvent:
 
 
 @dataclass(slots=True, frozen=True)
+class DtekGroupSchedule:
+    """Hourly queue schedule served by method=checkDisconUpdate.
+
+    ``days`` maps the Kyiv midnight of each published day to
+    group -> hour (1..24, hour 1 is 00:00-01:00) -> status code
+    (``yes``, ``no``, ``first``, ``second``, ``maybe``, ``mfirst``, ``msecond``).
+    """
+
+    update: str
+    updated_at: datetime | None = None
+    days: dict[datetime, dict[str, dict[int, str]]] = field(default_factory=dict)
+
+
+@dataclass(slots=True, frozen=True)
 class DtekCabinetUser:
     """Authenticated user info from ok.dtek cabinet."""
 
@@ -111,3 +125,6 @@ class DtekState:
     object_type: str | None = None
     cabinet_authenticated: bool = False
     outage_data_available: bool = True
+    schedule_updated: datetime | None = None
+    # ISO date -> "HH:MM" slot start -> status code, for the configured queue.
+    hourly_schedule: dict[str, dict[str, str]] = field(default_factory=dict)
