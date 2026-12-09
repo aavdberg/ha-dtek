@@ -67,8 +67,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: DtekConfigEntry) -> bool
     if portal == CABINET_PORTAL_NEW and dso != "dtek-dnem":
         raise ConfigEntryNotReady("New DTEK portal support is currently limited to Dnipro")
     client_class = DtekNewPortalClient if portal == CABINET_PORTAL_NEW else DtekApiClient
+    session = async_create_clientsession(hass, auto_cleanup=False)
     client = client_class(
-        session=async_create_clientsession(hass),
+        session=session,
         base_url=SUPPORTED_DSOS.get(dso, {}).get("base_url", "https://www.dtek-dnem.com.ua"),
         cabinet_base_url=cabinet_base_url_for_dso(dso),
         csrf_cookie=entry.data.get(CONF_CSRF_COOKIE),
@@ -84,8 +85,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: DtekConfigEntry) -> bool
             entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_close_on_stop))
         return completed
     finally:
-        if not completed and isinstance(client, DtekNewPortalClient):
-            await client.async_close()
+        if not completed:
+            await session.close()
+            if isinstance(client, DtekNewPortalClient):
+                await client.async_close()
 
 
 async def _async_setup_with_client(hass: HomeAssistant, entry: DtekConfigEntry, client: DtekApiClient) -> bool:
@@ -191,8 +194,10 @@ async def _async_setup_with_client(hass: HomeAssistant, entry: DtekConfigEntry, 
 async def async_unload_entry(hass: HomeAssistant, entry: DtekConfigEntry) -> bool:
     """Unload a config entry."""
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unloaded and isinstance(entry.runtime_data.client, DtekNewPortalClient):
-        await entry.runtime_data.client.async_close()
+    if unloaded:
+        await entry.runtime_data.client.session.close()
+        if isinstance(entry.runtime_data.client, DtekNewPortalClient):
+            await entry.runtime_data.client.async_close()
     return unloaded
 
 

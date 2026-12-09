@@ -626,6 +626,11 @@ class DtekApiClient:
         return self._base_url
 
     @property
+    def session(self) -> aiohttp.ClientSession:
+        """Return the HTTP session owned by this client."""
+        return self._session
+
+    @property
     def has_csrf_cookie(self) -> bool:
         """Return whether an explicit portal CSRF cookie is configured."""
         return bool(self._csrf_cookie)

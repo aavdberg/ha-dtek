@@ -25,7 +25,7 @@ from custom_components.dtek.api.models import (
     DtekHouseInfo,
 )
 from custom_components.dtek.api.new_portal import DtekNewPortalClient
-from custom_components.dtek.config_flow import DtekConfigFlow
+from custom_components.dtek.config_flow import DtekConfigFlow, _validate_csrf_cookie
 
 
 def _make_cabinet_flow(user: object, profile: object) -> DtekConfigFlow:
@@ -66,7 +66,11 @@ async def test_address_flow_validates_and_stores_only_extracted_cookie(monkeypat
     client.async_get_home_numbers = AsyncMock(return_value=lookup)
     monkeypatch.setattr("custom_components.dtek.config_flow.DtekApiClient", MagicMock(return_value=client))
     monkeypatch.setattr("custom_components.dtek.config_flow.async_get_clientsession", lambda hass: object())
-    monkeypatch.setattr("custom_components.dtek.config_flow.async_create_clientsession", lambda hass: object())
+    flow_session = MagicMock()
+    flow_session.close = AsyncMock()
+    monkeypatch.setattr(
+        "custom_components.dtek.config_flow.async_create_clientsession", lambda hass, **kwargs: flow_session
+    )
 
     result = await flow.async_step_address(
         {"city": "Synthetic City", "street": "Synthetic Street", "house_number": "1", "csrf_cookie": "curl text"}
@@ -76,6 +80,25 @@ async def test_address_flow_validates_and_stores_only_extracted_cookie(monkeypat
     assert result["data"]["csrf_cookie"] == cookie
     assert "curl text" not in str(result["data"])
     client.async_get_home_numbers.assert_awaited_once()
+    flow_session.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failed_csrf_cookie_validation_closes_short_lived_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = MagicMock()
+    session.close = AsyncMock()
+    client = MagicMock()
+    client.async_get_group_schedule = AsyncMock(side_effect=DtekCsrfError("rejected"))
+    monkeypatch.setattr("custom_components.dtek.config_flow.extract_csrf_cookie", lambda text: "synthetic-cookie")
+    monkeypatch.setattr(
+        "custom_components.dtek.config_flow.async_create_clientsession", lambda *args, **kwargs: session
+    )
+    monkeypatch.setattr("custom_components.dtek.config_flow.DtekApiClient", MagicMock(return_value=client))
+
+    with pytest.raises(DtekCsrfError):
+        await _validate_csrf_cookie(MagicMock(), "https://example.invalid", "synthetic paste")
+
+    session.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -91,6 +114,28 @@ async def test_manual_flow_rejects_invalid_cookie(monkeypatch: pytest.MonkeyPatc
     result = await flow.async_step_manual_group({"group": "GPV1.2", "csrf_cookie": "invalid"})
 
     assert result["errors"] == {"base": "invalid_csrf_cookie"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("validation_error", "expected_step"),
+    [(None, "reauth_confirm"), (DtekCsrfError("rejected"), "reauth_csrf")],
+)
+async def test_reauth_routes_to_cookie_form_only_when_cookie_is_rejected(
+    reauth_flow: tuple[DtekConfigFlow, MagicMock, dict[str, MagicMock]],
+    monkeypatch: pytest.MonkeyPatch,
+    validation_error: Exception | None,
+    expected_step: str,
+) -> None:
+    flow, entry, _ = reauth_flow
+    entry.data["csrf_cookie"] = "synthetic-cookie"
+    validation = AsyncMock(return_value="synthetic-cookie", side_effect=validation_error)
+    monkeypatch.setattr("custom_components.dtek.config_flow._validate_csrf_cookie", validation)
+
+    result = await flow.async_step_reauth(entry.data)
+
+    assert result["step_id"] == expected_step
+    validation.assert_awaited_once()
 
 
 @pytest.fixture(autouse=True)

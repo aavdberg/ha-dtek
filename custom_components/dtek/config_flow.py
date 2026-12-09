@@ -69,13 +69,15 @@ async def _validate_csrf_cookie(hass: Any, base_url: str, pasted: str, session: 
     cookie = extract_csrf_cookie(pasted)
     if not cookie:
         raise DtekCsrfError("No DTEK CSRF cookie was found in the supplied text")
-    client = DtekApiClient(
-        session=session or async_create_clientsession(hass),
-        base_url=base_url,
-        csrf_cookie=cookie,
-    )
-    await client.async_get_group_schedule()
-    return cookie
+    owns_session = session is None
+    session = session or async_create_clientsession(hass, auto_cleanup=False)
+    try:
+        client = DtekApiClient(session=session, base_url=base_url, csrf_cookie=cookie)
+        await client.async_get_group_schedule()
+        return cookie
+    finally:
+        if owns_session:
+            await session.close()
 
 
 class _AbortCabinetStep(Exception):
@@ -264,7 +266,13 @@ class DtekConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> config_entries.ConfigFlowResult:
         """Prompt for new credentials without changing account identity."""
         if entry_data.get(CONF_CSRF_COOKIE):
-            return await self.async_step_reauth_csrf()
+            try:
+                dso = entry_data.get(CONF_DSO, DEFAULT_DSO)
+                await _validate_csrf_cookie(self.hass, SUPPORTED_DSOS[dso]["base_url"], entry_data[CONF_CSRF_COOKIE])
+            except DtekCsrfError:
+                return await self.async_step_reauth_csrf()
+            except DtekError:
+                pass
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_csrf(self, user_input: dict[str, Any] | None = None) -> config_entries.ConfigFlowResult:
@@ -353,7 +361,7 @@ class DtekConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._house_number = user_input[CONF_HOUSE_NUMBER].strip()
 
             pasted_cookie = user_input.get(CONF_CSRF_COOKIE, "").strip()
-            session = async_create_clientsession(self.hass)
+            session = async_create_clientsession(self.hass, auto_cleanup=False)
             base_url = SUPPORTED_DSOS[self._dso]["base_url"]
             csrf_cookie = None
 
@@ -415,6 +423,8 @@ class DtekConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
             except DtekError:
                 errors["base"] = "unknown"
+            finally:
+                await session.close()
 
         fields: dict[Any, Any] = {
             vol.Required(CONF_CITY, default=self._city or "м. Дніпро"): str,

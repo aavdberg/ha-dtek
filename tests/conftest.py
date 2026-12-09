@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import types
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -136,7 +137,16 @@ def _install_homeassistant_stubs() -> None:
         return getattr(hass, "session", None)
 
     aiohttp_client.async_get_clientsession = async_get_clientsession
-    aiohttp_client.async_create_clientsession = async_get_clientsession
+
+    def async_create_clientsession(hass: Any, *, auto_cleanup: bool = True) -> Any:
+        session = async_get_clientsession(hass)
+        if session is None:
+            session = MagicMock()
+        if isinstance(session, MagicMock) and not isinstance(session.close, AsyncMock):
+            session.close = AsyncMock()
+        return session
+
+    aiohttp_client.async_create_clientsession = async_create_clientsession
 
     selector = _ensure_module("homeassistant.helpers.selector")
 
