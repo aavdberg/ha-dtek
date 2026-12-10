@@ -8,10 +8,10 @@ from datetime import timedelta
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 from .api import DtekApiClient, DtekAuthError, DtekError, DtekRateLimitError
 from .api.new_portal import DtekNewPortalClient
+from .api.session import create_portal_session
 from .const import (
     CABINET_PORTAL_LEGACY,
     CABINET_PORTAL_NEW,
@@ -67,7 +67,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DtekConfigEntry) -> bool
     if portal == CABINET_PORTAL_NEW and dso != "dtek-dnem":
         raise ConfigEntryNotReady("New DTEK portal support is currently limited to Dnipro")
     client_class = DtekNewPortalClient if portal == CABINET_PORTAL_NEW else DtekApiClient
-    session = async_create_clientsession(hass)
+    session = create_portal_session()
     client = client_class(
         session=session,
         base_url=SUPPORTED_DSOS.get(dso, {}).get("base_url", "https://www.dtek-dnem.com.ua"),
@@ -77,10 +77,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: DtekConfigEntry) -> bool
     completed = False
     try:
         completed = await _async_setup_with_client(hass, entry, client)
-        if completed and isinstance(client, DtekNewPortalClient):
+        if completed:
 
             async def _async_close_on_stop(event: Event) -> None:
-                await client.async_close()
+                await session.close()
+                if isinstance(client, DtekNewPortalClient):
+                    await client.async_close()
 
             entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_close_on_stop))
         return completed

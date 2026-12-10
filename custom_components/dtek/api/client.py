@@ -229,7 +229,7 @@ class _PortalCooldown:
     reason: str
 
 
-# HA reuses its HTTP session across config-entry setup attempts and reloads.
+# Cooldowns persist across clients that share the same owned HTTP session.
 _PORTAL_COOLDOWNS: WeakKeyDictionary[aiohttp.ClientSession, dict[str, _PortalCooldown]] = WeakKeyDictionary()
 
 # Regex patterns for CSRF token

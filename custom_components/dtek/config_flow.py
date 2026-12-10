@@ -9,7 +9,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers import selector
-from homeassistant.helpers.aiohttp_client import async_create_clientsession, async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import (
     DtekAddressNotFoundError,
@@ -25,6 +25,7 @@ from .api import (
     normalize_house_number,
 )
 from .api.new_portal import DtekNewPortalClient
+from .api.session import create_portal_session
 from .const import (
     CABINET_PORTAL_LEGACY,
     CABINET_PORTAL_NEW,
@@ -70,7 +71,7 @@ async def _validate_csrf_cookie(hass: Any, base_url: str, pasted: str, session: 
     if not cookie:
         raise DtekCsrfError("No DTEK CSRF cookie was found in the supplied text")
     owns_session = session is None
-    session = session or async_create_clientsession(hass, auto_cleanup=False)
+    session = session or create_portal_session()
     try:
         client = DtekApiClient(session=session, base_url=base_url, csrf_cookie=cookie)
         await client.async_get_group_schedule()
@@ -363,7 +364,7 @@ class DtekConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._house_number = user_input[CONF_HOUSE_NUMBER].strip()
 
             pasted_cookie = user_input.get(CONF_CSRF_COOKIE, "").strip()
-            session = async_create_clientsession(self.hass, auto_cleanup=False)
+            session = create_portal_session()
             base_url = SUPPORTED_DSOS[self._dso]["base_url"]
             csrf_cookie = None
 

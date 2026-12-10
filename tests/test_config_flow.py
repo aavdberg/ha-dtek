@@ -68,9 +68,7 @@ async def test_address_flow_validates_and_stores_only_extracted_cookie(monkeypat
     monkeypatch.setattr("custom_components.dtek.config_flow.async_get_clientsession", lambda hass: object())
     flow_session = MagicMock()
     flow_session.close = AsyncMock()
-    monkeypatch.setattr(
-        "custom_components.dtek.config_flow.async_create_clientsession", lambda hass, **kwargs: flow_session
-    )
+    monkeypatch.setattr("custom_components.dtek.config_flow.create_portal_session", lambda: flow_session)
 
     result = await flow.async_step_address(
         {"city": "Synthetic City", "street": "Synthetic Street", "house_number": "1", "csrf_cookie": "curl text"}
@@ -90,8 +88,10 @@ async def test_failed_csrf_cookie_validation_closes_short_lived_session(monkeypa
     client = MagicMock()
     client.async_get_group_schedule = AsyncMock(side_effect=DtekCsrfError("rejected"))
     monkeypatch.setattr("custom_components.dtek.config_flow.extract_csrf_cookie", lambda text: "synthetic-cookie")
+    monkeypatch.setattr("custom_components.dtek.config_flow.create_portal_session", lambda: session)
     monkeypatch.setattr(
-        "custom_components.dtek.config_flow.async_create_clientsession", lambda *args, **kwargs: session
+        "homeassistant.helpers.aiohttp_client.async_create_clientsession",
+        MagicMock(side_effect=AssertionError("HA-managed session must not be closed by this flow")),
     )
     monkeypatch.setattr("custom_components.dtek.config_flow.DtekApiClient", MagicMock(return_value=client))
 

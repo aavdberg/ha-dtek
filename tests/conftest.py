@@ -130,6 +130,7 @@ def _install_homeassistant_stubs() -> None:
 
     helpers = _ensure_module("homeassistant.helpers")
     helpers.__path__ = []
+    ha.helpers = helpers
 
     aiohttp_client = _ensure_module("homeassistant.helpers.aiohttp_client")
 
@@ -147,6 +148,7 @@ def _install_homeassistant_stubs() -> None:
         return session
 
     aiohttp_client.async_create_clientsession = async_create_clientsession
+    helpers.aiohttp_client = aiohttp_client
 
     selector = _ensure_module("homeassistant.helpers.selector")
 

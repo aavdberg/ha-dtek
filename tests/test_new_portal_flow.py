@@ -154,8 +154,9 @@ async def test_runtime_uses_selected_new_client_during_public_cooldown(
     existing = entry()
     existing.options = {"cabinet_portal": "new"}
     hass = MagicMock()
-    hass.session = MagicMock()
-    hass.session.close = AsyncMock()
+    session = MagicMock()
+    session.close = AsyncMock()
+    monkeypatch.setattr("custom_components.dtek.create_portal_session", lambda: session)
     hass.config_entries.async_forward_entry_setups = AsyncMock()
     monkeypatch.setattr(
         DtekNewPortalClient, "raise_if_portal_cooling_down", MagicMock(side_effect=DtekRateLimitError("paused"))
@@ -173,24 +174,28 @@ async def test_runtime_uses_selected_new_client_during_public_cooldown(
     stop_callback = hass.bus.async_listen_once.call_args.args[1]
     await stop_callback(MagicMock())
     new_client["async_close"].assert_awaited_once()
+    session.close.assert_awaited_once()
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
     assert await async_unload_entry(hass, existing)
     assert new_client["async_close"].await_count == 2
-    hass.session.close.assert_awaited_once()
+    assert session.close.await_count == 2
 
 
 @pytest.mark.asyncio
-async def test_failed_setup_closes_private_session(new_client: dict[str, AsyncMock]) -> None:
+async def test_failed_setup_closes_private_session(
+    new_client: dict[str, AsyncMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
     existing = entry()
     existing.options = {"cabinet_portal": "new"}
     hass = MagicMock()
-    hass.session = MagicMock()
-    hass.session.close = AsyncMock()
+    session = MagicMock()
+    session.close = AsyncMock()
+    monkeypatch.setattr("custom_components.dtek.create_portal_session", lambda: session)
     new_client["async_cabinet_authenticate"].side_effect = DtekAuthError("test rejection")
     with pytest.raises(ConfigEntryAuthFailed):
         await async_setup_entry(hass, existing)
     new_client["async_close"].assert_awaited_once()
-    hass.session.close.assert_awaited_once()
+    session.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -210,6 +215,9 @@ async def test_failed_first_refresh_closes_private_session(
 ) -> None:
     existing = entry()
     existing.options = {"cabinet_portal": "new"}
+    session = MagicMock()
+    session.close = AsyncMock()
+    monkeypatch.setattr("custom_components.dtek.create_portal_session", lambda: session)
     monkeypatch.setattr(
         DtekDataUpdateCoordinator,
         "async_config_entry_first_refresh",
@@ -218,6 +226,7 @@ async def test_failed_first_refresh_closes_private_session(
     with pytest.raises(ConfigEntryNotReady):
         await async_setup_entry(MagicMock(), existing)
     new_client["async_close"].assert_awaited_once()
+    session.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
