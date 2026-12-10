@@ -125,6 +125,15 @@
       "schedule_updated": {
         "name": "Графік оновлено"
       },
+      "portal_data_updated": {
+        "name": "Дата оновлення інформації"
+      },
+      "outage_start": {
+        "name": "Час початку"
+      },
+      "last_update": {
+        "name": "Останнє оновлення"
+      },
       "balance": {
         "name": "Баланс рахунку"
       },

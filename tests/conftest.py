@@ -41,6 +41,11 @@ def _install_homeassistant_stubs() -> None:
     constants = _ensure_module("homeassistant.const")
     constants.EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
 
+    class EntityCategory:
+        DIAGNOSTIC = "diagnostic"
+
+    constants.EntityCategory = EntityCategory
+
     config_entries = _ensure_module("homeassistant.config_entries")
 
     class ConfigEntry:
@@ -279,6 +284,8 @@ def _install_homeassistant_stubs() -> None:
         key: str
         translation_key: str = ""
         device_class: str = ""
+        entity_category: str | None = None
+        entity_registry_enabled_default: bool = True
         icon: str = ""
         native_unit_of_measurement: str | None = None
 

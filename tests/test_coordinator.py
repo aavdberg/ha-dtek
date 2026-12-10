@@ -217,6 +217,18 @@ async def test_coordinator_update_data_with_address() -> None:
 
 
 @pytest.mark.asyncio
+async def test_coordinator_carries_portal_data_updated_timestamp() -> None:
+    timestamp = datetime(2026, 12, 10, 11, 6, tzinfo=DTEK_TIMEZONE)
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock(return_value=DtekAddressLookupResult(result=True, updated_at=timestamp))
+    client.async_get_schedule = AsyncMock(return_value=[])
+    state = await DtekDataUpdateCoordinator(
+        MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street"
+    )._async_update_data()
+    assert state.portal_data_updated == timestamp
+
+
+@pytest.mark.asyncio
 async def test_coordinator_active_outage_power_expected_false() -> None:
     """Test power_expected is False when current outage is active."""
     hass = MagicMock()

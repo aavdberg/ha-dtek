@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from zoneinfo import ZoneInfo
+
+_DTEK_TIMEZONE = ZoneInfo("Europe/Kyiv")
 
 
 @dataclass(slots=True, frozen=True)
@@ -33,6 +36,7 @@ class DtekAddressLookupResult:
     houses: dict[str, DtekHouseInfo] = field(default_factory=dict)
     resolved_city: str | None = None
     resolved_street: str | None = None
+    updated_at: datetime | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -113,7 +117,8 @@ class DtekState:
     current_outage: DtekOutageEvent | None = None
     next_outage: DtekOutageEvent | None = None
     events: list[DtekOutageEvent] = field(default_factory=list)
-    last_updated: datetime = field(default_factory=datetime.now)
+    last_updated: datetime = field(default_factory=lambda: datetime.now(_DTEK_TIMEZONE))
+    portal_data_updated: datetime | None = None
     flags: dict[str, bool] = field(default_factory=dict)
     balance: float | None = None
     customer_name: str | None = None

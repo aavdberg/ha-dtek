@@ -125,6 +125,15 @@
       "schedule_updated": {
         "name": "Schedule updated"
       },
+      "portal_data_updated": {
+        "name": "Information updated"
+      },
+      "outage_start": {
+        "name": "Start time"
+      },
+      "last_update": {
+        "name": "Last update"
+      },
       "balance": {
         "name": "Account balance"
       },

@@ -387,6 +387,32 @@ async def test_get_home_numbers_success(mock_home_num_response: dict[str, Any]) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timestamp", "expected"),
+    [("10:11 10.12.2026", datetime(2026, 12, 10, 10, 11, tzinfo=DTEK_TIMEZONE)), ("garbage", None), (None, None)],
+)
+async def test_get_home_numbers_parses_portal_update_timestamp(
+    timestamp: str | None, expected: datetime | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = MagicMock(spec=aiohttp.ClientSession)
+    client = DtekApiClient(session=session)
+    client._csrf_token = "cached_token"
+    response: dict[str, Any] = {"result": True, "1": {"sub_type_reason": ["GPV1.2"]}}
+    if timestamp is not None:
+        response["updateTimestamp"] = timestamp
+    session.post = MagicMock(return_value=MockResponse(status=200, json_data=response))
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.dtek.api.client"):
+        result = await client.async_get_home_numbers(
+            city="Synthetic City", street="Synthetic Street", auto_resolve=False
+        )
+
+    assert result.updated_at == expected
+    if timestamp is None or timestamp == "garbage":
+        assert "DTEK address update timestamp is" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_get_home_numbers_not_found() -> None:
     """Test when no houses are found and result is false."""
     session = MagicMock(spec=aiohttp.ClientSession)

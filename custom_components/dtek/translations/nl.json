@@ -125,6 +125,15 @@
       "schedule_updated": {
         "name": "Schema bijgewerkt"
       },
+      "portal_data_updated": {
+        "name": "Informatie bijgewerkt"
+      },
+      "outage_start": {
+        "name": "Starttijd"
+      },
+      "last_update": {
+        "name": "Laatst bijgewerkt"
+      },
       "balance": {
         "name": "Accountsaldo"
       },

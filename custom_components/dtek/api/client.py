@@ -1074,6 +1074,18 @@ class DtekApiClient:
 
         data = await self._async_post_ajax(payload)
 
+        updated_at = None
+        update_timestamp = data.get("updateTimestamp")
+        if isinstance(update_timestamp, str):
+            try:
+                updated_at = datetime.strptime(update_timestamp, HOUSE_DATE_FORMAT).replace(tzinfo=DTEK_TIMEZONE)
+            except ValueError:
+                _LOGGER.debug("DTEK address update timestamp is malformed")
+        elif update_timestamp is not None:
+            _LOGGER.debug("DTEK address update timestamp is malformed")
+        else:
+            _LOGGER.debug("DTEK address update timestamp is missing")
+
         # Parse flags
         result_flag = bool(data.get("result", False))
         lookup_result = DtekAddressLookupResult(
@@ -1086,6 +1098,7 @@ class DtekApiClient:
             show_user_group=bool(data.get("showUserGroup", False)),
             resolved_city=resolved_city,
             resolved_street=resolved_street,
+            updated_at=updated_at,
         )
 
         raw_houses = data.get("data")

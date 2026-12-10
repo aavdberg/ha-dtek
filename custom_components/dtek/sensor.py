@@ -12,6 +12,7 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorEntityDescription,
 )
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -65,6 +66,29 @@ SENSOR_DESCRIPTIONS: tuple[DtekSensorEntityDescription, ...] = (
         icon="mdi:calendar-clock",
         value_fn=lambda state: state.schedule_updated,
         attributes_fn=lambda state: {"hourly_schedule": state.hourly_schedule},
+    ),
+    DtekSensorEntityDescription(
+        key="portal_data_updated",
+        translation_key="portal_data_updated",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        icon="mdi:home-clock-outline",
+        value_fn=lambda state: state.portal_data_updated,
+    ),
+    DtekSensorEntityDescription(
+        key="outage_start",
+        translation_key="outage_start",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        icon="mdi:clock-start",
+        value_fn=lambda state: state.current_outage.start if state.current_outage else None,
+    ),
+    DtekSensorEntityDescription(
+        key="last_update",
+        translation_key="last_update",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        icon="mdi:update",
+        value_fn=lambda state: state.last_updated,
     ),
     DtekSensorEntityDescription(
         key="group",
@@ -170,7 +194,12 @@ async def async_setup_entry(
             account=account,
         )
 
-    async_add_entities([_build(description) for description in SENSOR_DESCRIPTIONS])
+    descriptions = [
+        description
+        for description in SENSOR_DESCRIPTIONS
+        if description.key != "portal_data_updated" or (coordinator.city and coordinator.street)
+    ]
+    async_add_entities([_build(description) for description in descriptions])
 
     if not entry.runtime_data.cabinet_enabled:
         return

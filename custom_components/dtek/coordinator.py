@@ -160,7 +160,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
 
         outage_data_available = True
         try:
-            flags, events, house_events = await self._async_fetch_outages(profile)
+            flags, events, house_events, portal_data_updated = await self._async_fetch_outages(profile)
         except DtekCsrfError as err:
             if self.client.has_csrf_cookie:
                 raise ConfigEntryAuthFailed("DTEK portal rejected the saved CSRF cookie; please reconnect") from err
@@ -174,7 +174,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
                 raise UpdateFailed(f"DTEK API error: {err}") from err
             _LOGGER.warning("DTEK outage data unavailable; cabinet data remains available (%s)", type(err).__name__)
             outage_data_available = False
-            flags, events, house_events = {}, [], []
+            flags, events, house_events, portal_data_updated = {}, [], [], None
 
         schedule = self.client.group_schedule if outage_data_available else None
         now = datetime.now(DTEK_TIMEZONE)
@@ -208,6 +208,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
             next_outage=next_outage,
             events=events,
             last_updated=now,
+            portal_data_updated=portal_data_updated,
             flags=flags,
             balance=profile.balance if profile else None,
             customer_name=(profile.customer_name if profile else None) or self.cabinet_customer_name,
@@ -225,11 +226,12 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
 
     async def _async_fetch_outages(
         self, profile: DtekCabinetProfile | None
-    ) -> tuple[dict[str, bool], list[DtekOutageEvent], list[DtekOutageEvent]]:
+    ) -> tuple[dict[str, bool], list[DtekOutageEvent], list[DtekOutageEvent], datetime | None]:
         """Fetch public outage data independently from cabinet metadata."""
         self.client.raise_if_portal_cooling_down()
         flags: dict[str, bool] = {}
         house_events: list[DtekOutageEvent] = []
+        portal_data_updated = None
         if self.city and self.street:
             lookup_result = await self.client.async_get_home_numbers(
                 city=self.city,
@@ -243,6 +245,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
                 "show_table_fact": lookup_result.show_table_fact,
                 "show_user_group": lookup_result.show_user_group,
             }
+            portal_data_updated = lookup_result.updated_at
             house_info = find_house_info(lookup_result.houses, self.house_number)
             if house_info is not None:
                 if not (profile and profile.group) and house_info.group and house_info.group != self.group:
@@ -255,4 +258,4 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
                 _LOGGER.debug("Configured house not present in DTEK address list")
 
         events = await self.client.async_get_schedule(group=self.group)
-        return flags, _merge_events(house_events, events), house_events
+        return flags, _merge_events(house_events, events), house_events, portal_data_updated
