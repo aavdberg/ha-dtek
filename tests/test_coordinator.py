@@ -247,6 +247,58 @@ async def test_coordinator_active_outage_power_expected_false() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("house_starts_later", [False, True])
+async def test_active_house_outage_wins_over_schedule(house_starts_later: bool) -> None:
+    now = datetime.now(DTEK_TIMEZONE)
+    house_start = now - timedelta(minutes=10) if not house_starts_later else now - timedelta(minutes=2)
+    house_end = now + timedelta(hours=1)
+    schedule = DtekOutageEvent(
+        start=now - timedelta(minutes=15), end=now + timedelta(hours=2), outage_type="planned", description="Schedule"
+    )
+    house = DtekHouseInfo(
+        house_num="1",
+        start_date=house_start.strftime("%H:%M %d.%m.%Y"),
+        end_date=house_end.strftime("%H:%M %d.%m.%Y"),
+        outage_type="2",
+        sub_type="House outage",
+    )
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock(return_value=DtekAddressLookupResult(result=True, houses={"1": house}))
+    client.async_get_schedule = AsyncMock(return_value=[schedule])
+    coordinator = DtekDataUpdateCoordinator(
+        MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street", house_number="1"
+    )
+
+    state = await coordinator._async_update_data()
+    assert state.current_outage is not None
+    assert state.current_outage.description == "House outage"
+    assert state.current_outage.start == house_start.replace(second=0, microsecond=0)
+    assert len(state.events) == 2
+
+
+@pytest.mark.asyncio
+async def test_schedule_is_current_after_house_outage_ends() -> None:
+    now = datetime.now(DTEK_TIMEZONE)
+    house = DtekHouseInfo(
+        house_num="1",
+        start_date=(now - timedelta(hours=2)).strftime("%H:%M %d.%m.%Y"),
+        end_date=(now - timedelta(minutes=1)).strftime("%H:%M %d.%m.%Y"),
+        outage_type="2",
+        sub_type="House outage",
+    )
+    schedule = DtekOutageEvent(
+        start=now - timedelta(minutes=30), end=now + timedelta(hours=1), outage_type="planned", description="Schedule"
+    )
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock(return_value=DtekAddressLookupResult(result=True, houses={"1": house}))
+    client.async_get_schedule = AsyncMock(return_value=[schedule])
+    state = await DtekDataUpdateCoordinator(
+        MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street", house_number="1"
+    )._async_update_data()
+    assert state.current_outage == schedule
+
+
+@pytest.mark.asyncio
 async def test_coordinator_cabinet_profile_update() -> None:
     """Test coordinator enriches state from the cabinet profile."""
     hass = MagicMock()

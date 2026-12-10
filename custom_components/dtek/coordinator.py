@@ -160,7 +160,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
 
         outage_data_available = True
         try:
-            flags, events = await self._async_fetch_outages(profile)
+            flags, events, house_events = await self._async_fetch_outages(profile)
         except DtekCsrfError as err:
             if self.client.has_csrf_cookie:
                 raise ConfigEntryAuthFailed("DTEK portal rejected the saved CSRF cookie; please reconnect") from err
@@ -174,7 +174,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
                 raise UpdateFailed(f"DTEK API error: {err}") from err
             _LOGGER.warning("DTEK outage data unavailable; cabinet data remains available (%s)", type(err).__name__)
             outage_data_available = False
-            flags, events = {}, []
+            flags, events, house_events = {}, [], []
 
         schedule = self.client.group_schedule if outage_data_available else None
         now = datetime.now(DTEK_TIMEZONE)
@@ -184,7 +184,14 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
         upcoming = [e for e in events if e.end > now]
         upcoming.sort(key=lambda e: e.start)
 
+        for event in house_events:
+            if event.start <= now < event.end:
+                current_outage = event
+                break
+
         for event in upcoming:
+            if current_outage is not None:
+                break
             if event.start <= now < event.end:
                 current_outage = event
                 break
@@ -218,7 +225,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
 
     async def _async_fetch_outages(
         self, profile: DtekCabinetProfile | None
-    ) -> tuple[dict[str, bool], list[DtekOutageEvent]]:
+    ) -> tuple[dict[str, bool], list[DtekOutageEvent], list[DtekOutageEvent]]:
         """Fetch public outage data independently from cabinet metadata."""
         self.client.raise_if_portal_cooling_down()
         flags: dict[str, bool] = {}
@@ -248,4 +255,4 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
                 _LOGGER.debug("Configured house not present in DTEK address list")
 
         events = await self.client.async_get_schedule(group=self.group)
-        return flags, _merge_events(house_events, events)
+        return flags, _merge_events(house_events, events), house_events
