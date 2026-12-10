@@ -243,6 +243,9 @@ INCAPSULA_RESOURCE_PATTERN = re.compile(
     r'<(?:script|iframe)\b[^>]*\bsrc\s*=\s*["\'][^"\']*/_Incapsula_Resource(?:[?"\'])',
     re.IGNORECASE,
 )
+_INCIDENT_ID_TEXT_PATTERN = re.compile(r"Incapsula\s+incident\s+ID\s*:\s*(\d+-\d+)", re.IGNORECASE)
+_INCIDENT_ID_URL_PATTERN = re.compile(r"incident_id(?:=|%3d)(\d+-\d+)", re.IGNORECASE)
+_SAFE_AJAX_METHODS = frozenset({METHOD_CHECK_DISCON_UPDATE, METHOD_GET_HOME_NUM, METHOD_GET_STREETS})
 
 SETTLEMENT_PREFIX_PATTERN = re.compile(
     r"^(с-ще|смт|м\.|с\.|тг|селище|село|місто)\s*",
@@ -619,6 +622,9 @@ class DtekApiClient:
         self._group_schedule: DtekGroupSchedule | None = None
         self._cabinet_token: str | None = None
         self._portal_cooldowns = _PORTAL_COOLDOWNS.setdefault(session, {})
+        self._last_successful_portal_response: float | None = None
+        self._successful_portal_requests_since_block = 0
+        self._portal_blocked_at: float | None = None
 
     @property
     def base_url(self) -> str:
@@ -646,13 +652,92 @@ class DtekApiClient:
             raise DtekRateLimitError(f"{cooldown.reason}; portal requests paused for another {remaining} seconds")
         del self._portal_cooldowns[self._base_url]
 
-    def _raise_portal_blocked(self, reason: str) -> NoReturn:
+    @staticmethod
+    def _logged_ajax_method(data: dict[str, Any] | None) -> str | None:
+        """Return the safe method field used to identify a portal AJAX request."""
+        if data is None:
+            return None
+        value = data.get("method")
+        return value if isinstance(value, str) and value in _SAFE_AJAX_METHODS else None
+
+    @staticmethod
+    def _incapsula_incident_id(text: str) -> str | None:
+        """Extract a numeric Incapsula incident ID from known stub formats."""
+        match = _INCIDENT_ID_TEXT_PATTERN.search(text) or _INCIDENT_ID_URL_PATTERN.search(unquote(text))
+        return match.group(1) if match else None
+
+    def _log_portal_request(
+        self,
+        *,
+        method: str,
+        path: str,
+        ajax_method: str | None,
+        status: int | str,
+        started_at: float,
+        incident_id: str | None = None,
+    ) -> None:
+        """Log request metadata only; never include request or response content."""
+        fields = (
+            f"method={method} path={path} ajax_method={ajax_method or '-'} "
+            f"status={status} duration_ms={(monotonic() - started_at) * 1000:.1f}"
+        )
+        if incident_id:
+            fields += f" incapsula_incident_id={incident_id}"
+        _LOGGER.debug("DTEK portal request %s", fields)
+
+    def _record_portal_success(self, *, method: str, path: str, ajax_method: str | None) -> None:
+        """Track a successful portal response and report the first recovery once."""
+        now = monotonic()
+        if self._portal_blocked_at is not None:
+            _LOGGER.info(
+                "DTEK portal recovered after %.1f seconds: method=%s path=%s ajax_method=%s",
+                now - self._portal_blocked_at,
+                method,
+                path,
+                ajax_method or "-",
+            )
+            self._portal_blocked_at = None
+        self._last_successful_portal_response = now
+        self._successful_portal_requests_since_block += 1
+
+    def _raise_portal_blocked(
+        self,
+        reason: str,
+        *,
+        method: str,
+        path: str,
+        status: int,
+        ajax_method: str | None = None,
+        incapsula_retry: bool,
+    ) -> NoReturn:
         self._csrf_token = None
+        now = monotonic()
+        seconds_since_success = (
+            "never"
+            if self._last_successful_portal_response is None
+            else f"{now - self._last_successful_portal_response:.1f}"
+        )
+        successful_requests = self._successful_portal_requests_since_block
+        self._successful_portal_requests_since_block = 0
+        self._portal_blocked_at = now
         self._portal_cooldowns[self._base_url] = _PortalCooldown(
-            retry_at=monotonic() + PORTAL_BLOCK_COOLDOWN_SECONDS,
+            retry_at=now + PORTAL_BLOCK_COOLDOWN_SECONDS,
             reason=reason,
         )
-        _LOGGER.warning("%s; pausing portal requests for 15 minutes", reason)
+        _LOGGER.warning(
+            "%s; pausing portal requests for 15 minutes "
+            "(method=%s path=%s ajax_method=%s status=%s incapsula_retry=%s csrf_cookie=%s "
+            "seconds_since_success=%s successful_requests_since_block=%s)",
+            reason,
+            method,
+            path,
+            ajax_method or "-",
+            status,
+            str(incapsula_retry).lower(),
+            "yes" if self._csrf_cookie else "no",
+            seconds_since_success,
+            successful_requests,
+        )
         raise DtekRateLimitError(f"{reason}; portal requests paused for 15 minutes")
 
     @staticmethod
@@ -663,9 +748,25 @@ class DtekApiClient:
             and not CSRF_JS_PATTERN.search(text)
         )
 
-    def _check_portal_challenge(self, text: str) -> None:
+    def _check_portal_challenge(
+        self,
+        text: str,
+        *,
+        method: str,
+        path: str,
+        status: int,
+        ajax_method: str | None,
+        incapsula_retry: bool,
+    ) -> None:
         if self._is_portal_challenge(text):
-            self._raise_portal_blocked("DTEK portal returned an Incapsula security page instead of portal data")
+            self._raise_portal_blocked(
+                "DTEK portal returned an Incapsula security page instead of portal data",
+                method=method,
+                path=path,
+                status=status,
+                ajax_method=ajax_method,
+                incapsula_retry=incapsula_retry,
+            )
 
     def _cabinet_headers(self, token: str | None = None) -> dict[str, str]:
         """Return headers for cabinet REST calls."""
@@ -696,33 +797,69 @@ class DtekApiClient:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
         }
+        started_at = monotonic()
+        status: int | str = "error"
+        request_logged = False
         try:
             async with self._session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                status = resp.status
                 issued_cookies = bool(resp.cookies)
+                text = await resp.text()
+                challenge = self._is_portal_challenge(text)
+                self._log_portal_request(
+                    method="GET",
+                    path=SHUTDOWNS_PATH,
+                    ajax_method=None,
+                    status=status,
+                    started_at=started_at,
+                    incident_id=self._incapsula_incident_id(text) if challenge or status in (403, 429) else None,
+                )
+                request_logged = True
                 if resp.status == 429:
-                    self._raise_portal_blocked("DTEK portal rate limit / WAF response (HTTP 429)")
+                    self._raise_portal_blocked(
+                        "DTEK portal rate limit / WAF response (HTTP 429)",
+                        method="GET",
+                        path=SHUTDOWNS_PATH,
+                        status=resp.status,
+                        incapsula_retry=not retry_challenge,
+                    )
                 if resp.status == 403 and retry_challenge and issued_cookies:
-                    _LOGGER.debug("DTEK portal answered 403 with new cookies; retrying once")
                     return await self.async_ensure_csrf_token(force_refresh=True, retry_challenge=False)
                 if resp.status == 403:
                     self._raise_portal_blocked(
                         "DTEK portal denied the request with HTTP 403; the portal or its WAF may be blocking "
-                        "this connection"
+                        "this connection",
+                        method="GET",
+                        path=SHUTDOWNS_PATH,
+                        status=resp.status,
+                        incapsula_retry=not retry_challenge,
                     )
                 if resp.status >= 400:
                     raise DtekConnectionError(f"Failed to fetch DTEK portal: HTTP {resp.status}")
-
-                text = await resp.text()
         except (TimeoutError, aiohttp.ClientError) as err:
+            if not request_logged:
+                self._log_portal_request(
+                    method="GET",
+                    path=SHUTDOWNS_PATH,
+                    ajax_method=None,
+                    status=status,
+                    started_at=started_at,
+                )
             raise DtekConnectionError(f"Connection error while fetching DTEK portal: {err}") from err
 
         self.raise_if_portal_cooling_down()
         if retry_challenge and issued_cookies and self._is_portal_challenge(text):
             # First contact gets the Incapsula stub plus visid/incap_ses cookies;
             # with those cookies the same request returns the real page.
-            _LOGGER.debug("DTEK portal answered with an Incapsula stub and new cookies; retrying once")
             return await self.async_ensure_csrf_token(force_refresh=True, retry_challenge=False)
-        self._check_portal_challenge(text)
+        self._check_portal_challenge(
+            text,
+            method="GET",
+            path=SHUTDOWNS_PATH,
+            status=int(status),
+            ajax_method=None,
+            incapsula_retry=not retry_challenge,
+        )
 
         # Extract CSRF token
         match = CSRF_META_PATTERN.search(text)
@@ -750,17 +887,20 @@ class DtekApiClient:
                 except Exception:
                     pass
 
+        self._record_portal_success(method="GET", path=SHUTDOWNS_PATH, ajax_method=None)
         return self._csrf_token
 
     async def _async_post_ajax(
         self,
         data: dict[str, Any],
         retry_count: int = 0,
+        incapsula_retry: bool = False,
     ) -> dict[str, Any]:
         """Send a stateful AJAX request with CSRF token and retries."""
         csrf_token = await self.async_ensure_csrf_token()
         self.raise_if_portal_cooling_down()
 
+        ajax_method = self._logged_ajax_method(data)
         url = f"{self._base_url}{AJAX_PATH}"
         headers = {
             "User-Agent": PORTAL_USER_AGENT,
@@ -773,6 +913,9 @@ class DtekApiClient:
         if self._csrf_cookie:
             headers["Cookie"] = f"{CSRF_COOKIE_NAME}={self._csrf_cookie}"
 
+        started_at = monotonic()
+        status: int | str = "error"
+        request_logged = False
         try:
             async with self._session.post(
                 url,
@@ -780,20 +923,45 @@ class DtekApiClient:
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=25),
             ) as resp:
+                status = resp.status
+                response_text = await resp.text()
+                challenge = self._is_portal_challenge(response_text)
+                self._log_portal_request(
+                    method="POST",
+                    path=AJAX_PATH,
+                    ajax_method=ajax_method,
+                    status=status,
+                    started_at=started_at,
+                    incident_id=(
+                        self._incapsula_incident_id(response_text) if challenge or status in (403, 429) else None
+                    ),
+                )
+                request_logged = True
                 if resp.status == 429:
-                    self._raise_portal_blocked("DTEK portal rate limit / WAF response (HTTP 429)")
+                    self._raise_portal_blocked(
+                        "DTEK portal rate limit / WAF response (HTTP 429)",
+                        method="POST",
+                        path=AJAX_PATH,
+                        status=resp.status,
+                        ajax_method=ajax_method,
+                        incapsula_retry=incapsula_retry,
+                    )
 
                 if resp.status == 403 and retry_count == 0 and resp.cookies:
                     # Incapsula answers a client it has not seen yet with 403 and
                     # issues visid_incap_*/incap_ses_* cookies. The session keeps
                     # them, and the same request then reaches the portal.
-                    _LOGGER.debug("DTEK portal answered 403 with new cookies; retrying once")
-                    return await self._async_post_ajax(data, retry_count + 1)
+                    return await self._async_post_ajax(data, retry_count + 1, incapsula_retry=True)
 
                 if resp.status == 403:
                     self._raise_portal_blocked(
                         "DTEK portal denied the request with HTTP 403; the portal or its WAF may be blocking "
-                        "this connection"
+                        "this connection",
+                        method="POST",
+                        path=AJAX_PATH,
+                        status=resp.status,
+                        ajax_method=ajax_method,
+                        incapsula_retry=incapsula_retry,
                     )
 
                 if resp.status == 400 and self._csrf_cookie:
@@ -804,7 +972,7 @@ class DtekApiClient:
                     if retry_count == 0:
                         _LOGGER.debug("CSRF token expired or rejected (HTTP %d), refreshing token", resp.status)
                         await self.async_ensure_csrf_token(force_refresh=True)
-                        return await self._async_post_ajax(data, retry_count + 1)
+                        return await self._async_post_ajax(data, retry_count + 1, incapsula_retry=incapsula_retry)
                     raise DtekCsrfError(f"CSRF validation failed with HTTP {resp.status}")
 
                 if resp.status >= 500:
@@ -812,28 +980,44 @@ class DtekApiClient:
                         backoff = (INITIAL_BACKOFF * (2**retry_count)) + random.uniform(0.1, 0.5)
                         _LOGGER.warning("DTEK server error %d, retrying in %.1f seconds", resp.status, backoff)
                         await asyncio.sleep(backoff)
-                        return await self._async_post_ajax(data, retry_count + 1)
+                        return await self._async_post_ajax(data, retry_count + 1, incapsula_retry=incapsula_retry)
                     raise DtekResponseError(f"DTEK server error HTTP {resp.status}")
 
                 if resp.status >= 400:
                     raise DtekResponseError(f"DTEK request failed with HTTP {resp.status}")
 
-                self._check_portal_challenge(await resp.text())
+                self._check_portal_challenge(
+                    response_text,
+                    method="POST",
+                    path=AJAX_PATH,
+                    status=resp.status,
+                    ajax_method=ajax_method,
+                    incapsula_retry=incapsula_retry,
+                )
 
                 try:
                     json_data = await resp.json(content_type=None)
                 except Exception as err:
-                    raw_text = await resp.text()
+                    raw_text = response_text
                     raise DtekResponseError(f"Failed to parse DTEK JSON response: {raw_text[:200]}") from err
 
+                self._record_portal_success(method="POST", path=AJAX_PATH, ajax_method=ajax_method)
                 return json_data
 
         except (TimeoutError, aiohttp.ClientError) as err:
+            if not request_logged:
+                self._log_portal_request(
+                    method="POST",
+                    path=AJAX_PATH,
+                    ajax_method=ajax_method,
+                    status=status,
+                    started_at=started_at,
+                )
             if retry_count < MAX_RETRIES:
                 backoff = (INITIAL_BACKOFF * (2**retry_count)) + random.uniform(0.1, 0.5)
                 _LOGGER.warning("DTEK connection error, retrying in %.1f seconds: %s", backoff, err)
                 await asyncio.sleep(backoff)
-                return await self._async_post_ajax(data, retry_count + 1)
+                return await self._async_post_ajax(data, retry_count + 1, incapsula_retry=incapsula_retry)
             raise DtekConnectionError(f"Connection failed to DTEK endpoint: {err}") from err
 
     async def async_get_streets(self, force_refresh: bool = False) -> dict[str, list[str]]:

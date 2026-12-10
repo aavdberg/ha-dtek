@@ -797,6 +797,160 @@ async def test_post_ajax_does_not_retry_rate_limit_during_cooldown(monkeypatch: 
 
 
 @pytest.mark.asyncio
+async def test_portal_block_warning_has_safe_request_context(caplog: pytest.LogCaptureFixture) -> None:
+    cookie = _synthetic_csrf_cookie()
+    token = csrf_token_from_cookie(cookie)
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.cookie_jar = []
+    session.post = MagicMock(return_value=MockResponse(status=403, text_data="synthetic response"))
+    client = DtekApiClient(session=session, csrf_cookie=cookie)
+    request = {
+        "method": "getHomeNum",
+        "data[1][name]": "street",
+        "data[1][value]": "Synthetic Street 123",
+    }
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="custom_components.dtek.api.client"),
+        pytest.raises(DtekRateLimitError),
+    ):
+        await client._async_post_ajax(request)
+
+    warning = next(record.getMessage() for record in caplog.records if record.levelno == logging.WARNING)
+    assert "method=POST" in warning
+    assert "path=/ua/ajax" in warning
+    assert "ajax_method=getHomeNum" in warning
+    assert "status=403" in warning
+    assert "incapsula_retry=false" in warning
+    assert "csrf_cookie=yes" in warning
+    assert "seconds_since_success=never" in warning
+    assert "successful_requests_since_block=0" in warning
+    assert cookie not in caplog.text
+    assert token not in caplog.text
+    assert "Synthetic Street 123" not in caplog.text
+    assert "data[1][value]" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_portal_block_warning_reports_recent_success_count(caplog: pytest.LogCaptureFixture) -> None:
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.cookie_jar = []
+    session.get = MagicMock(
+        return_value=MockResponse(status=200, text_data='<meta name="csrf-token" content="test_token">')
+    )
+    session.post = MagicMock(return_value=MockResponse(status=403))
+    client = DtekApiClient(session)
+
+    with caplog.at_level(logging.WARNING, logger="custom_components.dtek.api.client"):
+        await client.async_ensure_csrf_token()
+        with pytest.raises(DtekRateLimitError):
+            await client._async_post_ajax({"method": "getHomeNum"})
+
+    record = next(record for record in caplog.records if record.levelno == logging.WARNING)
+    message = record.getMessage()
+    assert "seconds_since_success=never" not in message
+    assert "successful_requests_since_block=1" in message
+
+
+@pytest.mark.asyncio
+async def test_incapsula_retry_warning_and_incident_id_are_logged(caplog: pytest.LogCaptureFixture) -> None:
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.cookie_jar = []
+    session.post = MagicMock(
+        side_effect=[
+            MockResponse(status=403, text_data="first challenge", cookies={"incap": "synthetic"}),
+            MockResponse(
+                status=200,
+                text_data='<iframe src="/_Incapsula_Resource?incident_id=12345-67890"></iframe>',
+            ),
+        ]
+    )
+    client = DtekApiClient(session=session, csrf_cookie=_synthetic_csrf_cookie())
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="custom_components.dtek.api.client"),
+        pytest.raises(DtekRateLimitError),
+    ):
+        await client._async_post_ajax({"method": "checkDisconUpdate"})
+
+    warning = next(record.getMessage() for record in caplog.records if record.levelno == logging.WARNING)
+    assert "incapsula_retry=true" in warning
+    request_lines = [record.getMessage() for record in caplog.records if "DTEK portal request" in record.getMessage()]
+    assert len(request_lines) == 2
+    assert "status=403" in request_lines[0]
+    assert "status=200" in request_lines[1]
+    assert "incapsula_incident_id=12345-67890" in request_lines[1]
+
+
+@pytest.mark.asyncio
+async def test_portal_recovery_info_is_logged_once(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = MagicMock(side_effect=[1000.0, 1000.0, 1000.0, *([1900.0] * 10)])
+    monkeypatch.setattr("custom_components.dtek.api.client.monotonic", clock)
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.cookie_jar = []
+    session.get = MagicMock(
+        side_effect=[
+            MockResponse(status=403),
+            MockResponse(status=200, text_data='<meta name="csrf-token" content="test_token">'),
+        ]
+    )
+    client = DtekApiClient(session)
+
+    with caplog.at_level(logging.INFO, logger="custom_components.dtek.api.client"):
+        with pytest.raises(DtekRateLimitError):
+            await client.async_ensure_csrf_token()
+        assert await client.async_ensure_csrf_token() == "test_token"
+        assert await client.async_ensure_csrf_token() == "test_token"
+
+    recovery = [record for record in caplog.records if "DTEK portal recovered" in record.getMessage()]
+    assert len(recovery) == 1
+    assert "after 900.0 seconds" in recovery[0].getMessage()
+    assert "method=GET path=/ua/shutdowns" in recovery[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_successful_ajax_debug_logs_only_safe_request_metadata(caplog: pytest.LogCaptureFixture) -> None:
+    cookie = _synthetic_csrf_cookie()
+    token = csrf_token_from_cookie(cookie)
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.cookie_jar = []
+    session.post = MagicMock(
+        side_effect=[
+            MockResponse(status=403, cookies={"incap": "synthetic"}),
+            MockResponse(status=200, json_data={"result": False}),
+        ]
+    )
+    client = DtekApiClient(session=session, csrf_cookie=cookie)
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.dtek.api.client"):
+        await client._async_post_ajax(
+            {
+                "method": "checkDisconUpdate",
+                "data[1][name]": "street",
+                "data[1][value]": "Synthetic Street 123",
+            }
+        )
+
+    request_lines = [record.getMessage() for record in caplog.records if "DTEK portal request" in record.getMessage()]
+    assert len(request_lines) == 2
+    assert all("method=POST path=/ua/ajax ajax_method=checkDisconUpdate" in line for line in request_lines)
+    assert "status=403" in request_lines[0] and "status=200" in request_lines[1]
+    assert cookie not in caplog.text
+    assert token not in caplog.text
+    assert "Synthetic Street 123" not in caplog.text
+    assert "data[1][value]" not in caplog.text
+
+
+def test_incapsula_incident_id_parser_handles_text_and_resource_url() -> None:
+    assert DtekApiClient._incapsula_incident_id("Incapsula incident ID: 12345-67890") == "12345-67890"
+    assert DtekApiClient._incapsula_incident_id('<iframe src="/_Incapsula_Resource?incident_id=54321-09876">') == (
+        "54321-09876"
+    )
+
+
+@pytest.mark.asyncio
 async def test_post_ajax_retries_on_network_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Network failures are retried with backoff before succeeding."""
     delays: list[float] = []
