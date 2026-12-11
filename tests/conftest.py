@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import types
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -39,6 +40,11 @@ def _install_homeassistant_stubs() -> None:
     core.callback = callback
     constants = _ensure_module("homeassistant.const")
     constants.EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
+
+    class EntityCategory:
+        DIAGNOSTIC = "diagnostic"
+
+    constants.EntityCategory = EntityCategory
 
     config_entries = _ensure_module("homeassistant.config_entries")
 
@@ -129,6 +135,7 @@ def _install_homeassistant_stubs() -> None:
 
     helpers = _ensure_module("homeassistant.helpers")
     helpers.__path__ = []
+    ha.helpers = helpers
 
     aiohttp_client = _ensure_module("homeassistant.helpers.aiohttp_client")
 
@@ -136,6 +143,34 @@ def _install_homeassistant_stubs() -> None:
         return getattr(hass, "session", None)
 
     aiohttp_client.async_get_clientsession = async_get_clientsession
+
+    def async_create_clientsession(hass: Any, *, auto_cleanup: bool = True) -> Any:
+        session = async_get_clientsession(hass)
+        if session is None:
+            session = MagicMock()
+        if isinstance(session, MagicMock) and not isinstance(session.close, AsyncMock):
+            session.close = AsyncMock()
+        return session
+
+    aiohttp_client.async_create_clientsession = async_create_clientsession
+    helpers.aiohttp_client = aiohttp_client
+
+    selector = _ensure_module("homeassistant.helpers.selector")
+
+    class TextSelectorConfig:
+        def __init__(self, multiline: bool = False, **kwargs: Any) -> None:
+            self.multiline = multiline
+
+    class TextSelector:
+        def __init__(self, config: Any = None) -> None:
+            self.config = config
+
+        def __call__(self, value: Any) -> Any:
+            return value
+
+    selector.TextSelectorConfig = TextSelectorConfig
+    selector.TextSelector = TextSelector
+    helpers.selector = selector
 
     update_coordinator = _ensure_module("homeassistant.helpers.update_coordinator")
 
@@ -249,6 +284,8 @@ def _install_homeassistant_stubs() -> None:
         key: str
         translation_key: str = ""
         device_class: str = ""
+        entity_category: str | None = None
+        entity_registry_enabled_default: bool = True
         icon: str = ""
         native_unit_of_measurement: str | None = None
 

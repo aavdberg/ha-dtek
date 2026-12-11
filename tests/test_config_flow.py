@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import voluptuous as vol
 
 from custom_components.dtek.api import (
     DtekAddressNotFoundError,
@@ -25,7 +26,8 @@ from custom_components.dtek.api.models import (
     DtekHouseInfo,
 )
 from custom_components.dtek.api.new_portal import DtekNewPortalClient
-from custom_components.dtek.config_flow import DtekConfigFlow
+from custom_components.dtek.config_flow import DtekConfigFlow, DtekOptionsFlow, _validate_csrf_cookie
+from custom_components.dtek.const import CONF_HOUSE_UPDATE_INTERVAL, CONF_UPDATE_INTERVAL
 
 
 def _make_cabinet_flow(user: object, profile: object) -> DtekConfigFlow:
@@ -46,6 +48,113 @@ def _make_cabinet_flow(user: object, profile: object) -> DtekConfigFlow:
     patcher.start()
     flow._test_patcher = patcher
     return flow
+
+
+@pytest.mark.asyncio
+async def test_address_flow_validates_and_stores_only_extracted_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    flow = DtekConfigFlow()
+    flow.hass = MagicMock()
+    flow.async_set_unique_id = AsyncMock()
+    flow._abort_if_unique_id_configured = MagicMock()
+    flow.async_create_entry = lambda **kwargs: {"type": "create_entry", **kwargs}
+    flow._dso = "dtek-dnem"
+    cookie = "synthetic-url-encoded-cookie"
+    monkeypatch.setattr("custom_components.dtek.config_flow._validate_csrf_cookie", AsyncMock(return_value=cookie))
+    lookup = DtekAddressLookupResult(
+        result=True,
+        houses={"1": DtekHouseInfo(house_num="1", group="GPV1.2")},
+    )
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock(return_value=lookup)
+    monkeypatch.setattr("custom_components.dtek.config_flow.DtekApiClient", MagicMock(return_value=client))
+    monkeypatch.setattr("custom_components.dtek.config_flow.async_get_clientsession", lambda hass: object())
+    flow_session = MagicMock()
+    flow_session.close = AsyncMock()
+    monkeypatch.setattr("custom_components.dtek.config_flow.create_portal_session", lambda: flow_session)
+
+    result = await flow.async_step_address(
+        {"city": "Synthetic City", "street": "Synthetic Street", "house_number": "1", "csrf_cookie": "curl text"}
+    )
+
+    assert result["type"] == "create_entry"
+    assert result["data"]["csrf_cookie"] == cookie
+    assert "curl text" not in str(result["data"])
+    client.async_get_home_numbers.assert_awaited_once()
+    flow_session.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failed_csrf_cookie_validation_closes_short_lived_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = MagicMock()
+    session.close = AsyncMock()
+    client = MagicMock()
+    client.async_get_group_schedule = AsyncMock(side_effect=DtekCsrfError("rejected"))
+    monkeypatch.setattr("custom_components.dtek.config_flow.extract_csrf_cookie", lambda text: "synthetic-cookie")
+    monkeypatch.setattr("custom_components.dtek.config_flow.create_portal_session", lambda: session)
+    monkeypatch.setattr(
+        "homeassistant.helpers.aiohttp_client.async_create_clientsession",
+        MagicMock(side_effect=AssertionError("HA-managed session must not be closed by this flow")),
+    )
+    monkeypatch.setattr("custom_components.dtek.config_flow.DtekApiClient", MagicMock(return_value=client))
+
+    with pytest.raises(DtekCsrfError):
+        await _validate_csrf_cookie(MagicMock(), "https://example.invalid", "synthetic paste")
+
+    session.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_manual_flow_rejects_invalid_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    flow = DtekConfigFlow()
+    flow.hass = MagicMock()
+    flow._dso = "dtek-dnem"
+    monkeypatch.setattr(
+        "custom_components.dtek.config_flow._validate_csrf_cookie",
+        AsyncMock(side_effect=DtekCsrfError("invalid")),
+    )
+
+    result = await flow.async_step_manual_group({"group": "GPV1.2", "csrf_cookie": "invalid"})
+
+    assert result["errors"] == {"base": "invalid_csrf_cookie"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("validation_error", "expected_step"),
+    [(None, "reauth_confirm"), (DtekCsrfError("rejected"), "reauth_csrf")],
+)
+async def test_reauth_routes_to_cookie_form_only_when_cookie_is_rejected(
+    reauth_flow: tuple[DtekConfigFlow, MagicMock, dict[str, MagicMock]],
+    monkeypatch: pytest.MonkeyPatch,
+    validation_error: Exception | None,
+    expected_step: str,
+) -> None:
+    flow, entry, _ = reauth_flow
+    entry.data["csrf_cookie"] = "synthetic-cookie"
+    validation = AsyncMock(return_value="synthetic-cookie", side_effect=validation_error)
+    monkeypatch.setattr("custom_components.dtek.config_flow._validate_csrf_cookie", validation)
+
+    result = await flow.async_step_reauth(entry.data)
+
+    assert result["step_id"] == expected_step
+    validation.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_reauth_without_cabinet_phone_requests_cookie_directly(
+    reauth_flow: tuple[DtekConfigFlow, MagicMock, dict[str, MagicMock]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flow, entry, _ = reauth_flow
+    entry.data["csrf_cookie"] = "synthetic-cookie"
+    entry.data.pop("phone")
+    validation = AsyncMock()
+    monkeypatch.setattr("custom_components.dtek.config_flow._validate_csrf_cookie", validation)
+
+    result = await flow.async_step_reauth(entry.data)
+
+    assert result["step_id"] == "reauth_csrf"
+    validation.assert_not_awaited()
 
 
 @pytest.fixture(autouse=True)
@@ -422,6 +531,72 @@ async def test_reauth_updates_only_credentials_for_existing_dso(
         )
     else:
         clients["legacy"].async_get_cabinet_objects_info.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_options_flow_house_interval_default_and_range() -> None:
+    entry = MagicMock()
+    entry.data = {"dso": "dtek-oem", "city": "Synthetic City", "street": "Synthetic Street"}
+    entry.options = {}
+    flow = DtekOptionsFlow(entry)
+    flow.async_show_form = lambda **kwargs: kwargs
+
+    result = await flow.async_step_init()
+    schema = result["data_schema"]
+    defaults = {marker.schema: marker.default() for marker in schema.schema}
+    assert defaults[CONF_UPDATE_INTERVAL] == 5
+    assert defaults[CONF_HOUSE_UPDATE_INTERVAL] == 15
+
+    for value in (5, 60):
+        assert schema({CONF_UPDATE_INTERVAL: 5, CONF_HOUSE_UPDATE_INTERVAL: value})[CONF_HOUSE_UPDATE_INTERVAL] == value
+    with pytest.raises(vol.Invalid):
+        schema({CONF_UPDATE_INTERVAL: 5, CONF_HOUSE_UPDATE_INTERVAL: 4})
+    with pytest.raises(vol.Invalid):
+        schema({CONF_UPDATE_INTERVAL: 5, CONF_HOUSE_UPDATE_INTERVAL: 61})
+
+
+@pytest.mark.asyncio
+async def test_options_flow_preserves_schedule_interval_and_defaults_missing_house_interval() -> None:
+    entry = MagicMock()
+    entry.data = {"dso": "dtek-oem", "city": "Synthetic City", "street": "Synthetic Street"}
+    entry.options = {CONF_UPDATE_INTERVAL: 30}
+    flow = DtekOptionsFlow(entry)
+    flow.async_show_form = lambda **kwargs: kwargs
+
+    result = await flow.async_step_init()
+    defaults = {marker.schema: marker.default() for marker in result["data_schema"].schema}
+
+    assert defaults[CONF_UPDATE_INTERVAL] == 30
+    assert defaults[CONF_HOUSE_UPDATE_INTERVAL] == 15
+
+
+@pytest.mark.asyncio
+async def test_options_flow_hides_house_interval_without_city_and_street() -> None:
+    entry = MagicMock()
+    entry.data = {"dso": "dtek-oem"}
+    entry.options = {}
+    flow = DtekOptionsFlow(entry)
+    flow.async_show_form = lambda **kwargs: kwargs
+
+    result = await flow.async_step_init()
+
+    field_names = {marker.schema for marker in result["data_schema"].schema}
+    assert CONF_UPDATE_INTERVAL in field_names
+    assert CONF_HOUSE_UPDATE_INTERVAL not in field_names
+
+
+@pytest.mark.asyncio
+async def test_options_flow_shows_house_interval_for_cabinet_entry() -> None:
+    entry = MagicMock()
+    entry.data = {"dso": "dtek-oem", "phone": "synthetic-phone"}
+    entry.options = {}
+    flow = DtekOptionsFlow(entry)
+    flow.async_show_form = lambda **kwargs: kwargs
+
+    result = await flow.async_step_init()
+
+    field_names = {marker.schema for marker in result["data_schema"].schema}
+    assert CONF_HOUSE_UPDATE_INTERVAL in field_names
 
 
 @pytest.mark.asyncio

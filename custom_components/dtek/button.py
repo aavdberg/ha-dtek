@@ -57,4 +57,5 @@ class DtekRefreshButton(ButtonEntity):
 
     async def async_press(self) -> None:
         """Request a coordinator refresh immediately."""
+        self.coordinator.force_next_house_lookup()
         await self.coordinator.async_request_refresh()

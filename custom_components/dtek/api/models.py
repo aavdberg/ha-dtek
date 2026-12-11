@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from zoneinfo import ZoneInfo
+
+_DTEK_TIMEZONE = ZoneInfo("Europe/Kyiv")
 
 
 @dataclass(slots=True, frozen=True)
@@ -33,6 +36,7 @@ class DtekAddressLookupResult:
     houses: dict[str, DtekHouseInfo] = field(default_factory=dict)
     resolved_city: str | None = None
     resolved_street: str | None = None
+    updated_at: datetime | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -50,6 +54,20 @@ class DtekOutageEvent:
         """Return true if this outage is currently happening."""
         now = datetime.now(self.start.tzinfo)
         return self.start <= now < self.end
+
+
+@dataclass(slots=True, frozen=True)
+class DtekGroupSchedule:
+    """Hourly queue schedule served by method=checkDisconUpdate.
+
+    ``days`` maps the Kyiv midnight of each published day to
+    group -> hour (1..24, hour 1 is 00:00-01:00) -> status code
+    (``yes``, ``no``, ``first``, ``second``, ``maybe``, ``mfirst``, ``msecond``).
+    """
+
+    update: str
+    updated_at: datetime | None = None
+    days: dict[datetime, dict[str, dict[int, str]]] = field(default_factory=dict)
 
 
 @dataclass(slots=True, frozen=True)
@@ -99,7 +117,8 @@ class DtekState:
     current_outage: DtekOutageEvent | None = None
     next_outage: DtekOutageEvent | None = None
     events: list[DtekOutageEvent] = field(default_factory=list)
-    last_updated: datetime = field(default_factory=datetime.now)
+    last_updated: datetime = field(default_factory=lambda: datetime.now(_DTEK_TIMEZONE))
+    portal_data_updated: datetime | None = None
     flags: dict[str, bool] = field(default_factory=dict)
     balance: float | None = None
     customer_name: str | None = None
@@ -111,3 +130,6 @@ class DtekState:
     object_type: str | None = None
     cabinet_authenticated: bool = False
     outage_data_available: bool = True
+    schedule_updated: datetime | None = None
+    # ISO date -> "HH:MM" slot start -> status code, for the configured queue.
+    hourly_schedule: dict[str, dict[str, str]] = field(default_factory=dict)

@@ -8,24 +8,24 @@ import json
 import logging
 import random
 import re
+import secrets
+import shlex
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import ceil
 from time import monotonic
 from typing import Any, Final, NoReturn
+from urllib.parse import unquote
 from weakref import WeakKeyDictionary
 from zoneinfo import ZoneInfo
 
 import aiohttp
 
-from ..const import OUTAGE_TYPE_EMERGENCY, OUTAGE_TYPE_PLANNED
+from ..const import OUTAGE_TYPE_EMERGENCY, OUTAGE_TYPE_PLANNED, OUTAGE_TYPE_SCHEDULE
 from .endpoints import (
     AJAX_PATH,
-    METHOD_GET_CURRENT_SCHEDULE,
-    METHOD_GET_FACT,
+    METHOD_CHECK_DISCON_UPDATE,
     METHOD_GET_HOME_NUM,
-    METHOD_GET_PLAN,
-    METHOD_GET_SCHEDULE,
     METHOD_GET_STREETS,
     PATH_CABINET_AUTH_PERSON,
     PATH_CABINET_BALANCE,
@@ -48,11 +48,86 @@ from .models import (
     DtekAddressLookupResult,
     DtekCabinetProfile,
     DtekCabinetUser,
+    DtekGroupSchedule,
     DtekHouseInfo,
     DtekOutageEvent,
 )
 
 _LOGGER = logging.getLogger(__name__)
+CSRF_COOKIE_NAME: Final = "_csrf-dtek-dnem"
+_CSRF_COOKIE_TOKEN_PATTERN = re.compile(r'i:1;s:32:"([^"]{32})";')
+
+
+def extract_csrf_cookie(text: str) -> str | None:
+    """Extract only the DTEK CSRF cookie from cookie text or a copied cURL command."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+
+    candidates: list[str] = []
+    try:
+        parts = shlex.split(text)
+    except ValueError:
+        parts = text.split()
+
+    index = 0
+    while index < len(parts):
+        part = parts[index]
+        lower = part.lower()
+        if lower in ("-b", "--cookie") and index + 1 < len(parts):
+            candidates.append(parts[index + 1])
+            index += 2
+            continue
+        if lower in ("-h", "--header") and index + 1 < len(parts):
+            header = parts[index + 1]
+            if header.lower().startswith(("cookie:", "cookie ")):
+                candidates.append(header.split(":", 1)[-1].strip())
+            index += 2
+            continue
+        if lower.startswith("--cookie="):
+            candidates.append(part.split("=", 1)[1])
+        elif lower.startswith("-b") and len(part) > 2:
+            candidates.append(part[2:])
+        elif lower.startswith("-h") and len(part) > 2 and part[2:].lower().startswith("cookie:"):
+            candidates.append(part[2:].split(":", 1)[1].strip())
+        elif part.lower().startswith("cookie:"):
+            candidates.append(part.split(":", 1)[1].strip())
+        else:
+            candidates.append(part)
+        index += 1
+
+    for candidate in candidates:
+        if "=" not in candidate and csrf_token_from_cookie(candidate.strip()):
+            return candidate.strip()
+        for item in candidate.split(";"):
+            name, separator, value = item.strip().partition("=")
+            if separator and name.strip() == CSRF_COOKIE_NAME and value.strip():
+                return value.strip()
+    return None
+
+
+def csrf_token_from_cookie(value: str) -> str | None:
+    """Decode a Yii CSRF cookie and return its embedded 32-character token."""
+    if not isinstance(value, str):
+        return None
+    match = _CSRF_COOKIE_TOKEN_PATTERN.search(unquote(value))
+    if not match:
+        return None
+    try:
+        match.group(1).encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    return match.group(1)
+
+
+def mask_csrf_token(token: str) -> str:
+    """Create Yii2's URL-safe masked CSRF header value."""
+    token_bytes = token.encode("ascii")
+    if len(token_bytes) != 32:
+        raise ValueError("Yii CSRF token must contain exactly 32 ASCII bytes")
+    mask = secrets.token_bytes(32)
+    return base64.urlsafe_b64encode(mask + bytes(a ^ b for a, b in zip(mask, token_bytes, strict=True))).decode("ascii")
+
+
 _RESPONSE_SCHEMA_KEYS = frozenset(
     {
         "account",
@@ -139,6 +214,10 @@ def _value_type(value: Any) -> str:
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 )
+# The public shutdowns portal sits behind Incapsula, which rejects a client that
+# claims to be Chrome but never runs the JS challenge. An honest identifier gets
+# a 403 with fresh visid/incap_ses cookies once, and the retried request passes.
+PORTAL_USER_AGENT: Final = "ha-dtek (Home Assistant custom integration)"
 MAX_RETRIES = 3
 INITIAL_BACKOFF = 1.0
 PORTAL_BLOCK_COOLDOWN_SECONDS: Final = 15 * 60
@@ -150,7 +229,7 @@ class _PortalCooldown:
     reason: str
 
 
-# HA reuses its HTTP session across config-entry setup attempts and reloads.
+# Cooldowns persist across clients that share the same owned HTTP session.
 _PORTAL_COOLDOWNS: WeakKeyDictionary[aiohttp.ClientSession, dict[str, _PortalCooldown]] = WeakKeyDictionary()
 
 # Regex patterns for CSRF token
@@ -164,6 +243,9 @@ INCAPSULA_RESOURCE_PATTERN = re.compile(
     r'<(?:script|iframe)\b[^>]*\bsrc\s*=\s*["\'][^"\']*/_Incapsula_Resource(?:[?"\'])',
     re.IGNORECASE,
 )
+_INCIDENT_ID_TEXT_PATTERN = re.compile(r"Incapsula\s+incident\s+ID\s*:\s*(\d+-\d+)", re.IGNORECASE)
+_INCIDENT_ID_URL_PATTERN = re.compile(r"incident_id(?:=|%3d)(\d+-\d+)", re.IGNORECASE)
+_SAFE_AJAX_METHODS = frozenset({METHOD_CHECK_DISCON_UPDATE, METHOD_GET_HOME_NUM, METHOD_GET_STREETS})
 
 SETTLEMENT_PREFIX_PATTERN = re.compile(
     r"^(с-ще|смт|м\.|с\.|тг|селище|село|місто)\s*",
@@ -412,48 +494,110 @@ def _dedupe_events(events: list[DtekOutageEvent]) -> list[DtekOutageEvent]:
     return unique
 
 
-def _parse_schedule_payload(data: dict[str, Any], group: str | None) -> list[DtekOutageEvent]:
-    """Extract outage windows from a legacy schedule response.
+# checkDisconUpdate reports its version as "DD.MM.YYYY HH:MM" and the page sends
+# the last value it saw back as `update`. Any older value returns the full payload.
+SCHEDULE_UPDATE_FORMAT: Final = "%d.%m.%Y %H:%M"
+SCHEDULE_INITIAL_UPDATE: Final = "01.01.2000 00:00"
 
-    The retired methods were never observed returning data, so this stays
-    deliberately tolerant: anything that does not look like a start/end pair is
-    skipped rather than raising.
-    """
+# Minutes without power inside an hour slot, per status code. "maybe", "mfirst"
+# and "msecond" only appear in the weekly probable schedule (`preset`) and are
+# not confirmed outages, so they are deliberately absent.
+SCHEDULE_OFF_MINUTES: Final[dict[str, tuple[int, int]]] = {
+    "no": (0, 60),
+    "first": (0, 30),
+    "second": (30, 60),
+}
+SCHEDULE_OUTAGE_DESCRIPTION: Final = "Відключення за графіком"
+
+
+def _group_key(group: str) -> str:
+    """Map "GPV1.2", "ГПВ1.2" or "1.2" to the portal's "GPV1.2" key."""
+    normalized = normalize_group(group)
+    return normalized if normalized.startswith("GPV") else f"GPV{normalized}"
+
+
+def parse_group_schedule(data: dict[str, Any]) -> DtekGroupSchedule | None:
+    """Parse a checkDisconUpdate payload, returning None when it has no schedule."""
+    fact = data.get("fact")
+    if not isinstance(fact, dict):
+        return None
+    update = str(fact.get("update") or "").strip()
+    try:
+        updated_at: datetime | None = datetime.strptime(update, SCHEDULE_UPDATE_FORMAT).replace(tzinfo=DTEK_TIMEZONE)
+    except ValueError:
+        updated_at = None
+
+    days: dict[datetime, dict[str, dict[int, str]]] = {}
+    raw_days = fact.get("data")
+    if isinstance(raw_days, dict):
+        for day_ts, groups in raw_days.items():
+            if not isinstance(groups, dict):
+                continue
+            try:
+                day = datetime.fromtimestamp(int(day_ts), DTEK_TIMEZONE)
+            except (TypeError, ValueError, OverflowError):
+                _LOGGER.debug("Ignoring DTEK schedule day with invalid timestamp: %s", day_ts)
+                continue
+            parsed_groups: dict[str, dict[int, str]] = {}
+            for group, hours in groups.items():
+                if not isinstance(hours, dict):
+                    continue
+                slots: dict[int, str] = {}
+                for hour, status in hours.items():
+                    try:
+                        slots[int(hour)] = str(status)
+                    except (TypeError, ValueError):
+                        continue
+                parsed_groups[str(group)] = slots
+            days[day] = parsed_groups
+
+    return DtekGroupSchedule(update=update, updated_at=updated_at, days=days)
+
+
+def hourly_schedule_for_group(schedule: DtekGroupSchedule, group: str) -> dict[str, dict[str, str]]:
+    """Return {ISO date: {"HH:MM": status}} for one queue, as shown in the portal table."""
+    key = _group_key(group)
+    table: dict[str, dict[str, str]] = {}
+    for day in sorted(schedule.days):
+        hours = schedule.days[day].get(key)
+        if hours:
+            table[day.date().isoformat()] = {f"{hour - 1:02d}:00": hours[hour] for hour in sorted(hours)}
+    return table
+
+
+def schedule_events_for_group(schedule: DtekGroupSchedule, group: str) -> list[DtekOutageEvent]:
+    """Turn the hourly slots of one queue into merged outage windows."""
+    key = _group_key(group)
     events: list[DtekOutageEvent] = []
-
-    candidates: list[Any] = []
-    for key in ("data", "fact", "preset", "schedule", "plan"):
-        value = data.get(key)
-        if isinstance(value, list):
-            candidates.extend(value)
-        elif isinstance(value, dict):
-            nested = value.get("data")
-            candidates.extend(nested if isinstance(nested, list) else value.values())
-
-    for item in candidates:
-        if not isinstance(item, dict):
+    for day in sorted(schedule.days):
+        hours = schedule.days[day].get(key)
+        if not hours:
             continue
-        start = _parse_house_datetime(str(item.get("start_date") or item.get("start") or ""))
-        end = _parse_house_datetime(str(item.get("end_date") or item.get("end") or ""))
-        if start is None or end is None or end <= start:
-            continue
-        outage_type = OUTAGE_TYPE_CODES.get(str(item.get("type", "")).strip())
-        if outage_type is None:
-            _LOGGER.debug("Ignoring DTEK schedule entry with unknown type: %s", item.get("type"))
-            continue
-        description = str(item.get("sub_type") or "").strip()
-        if not description and outage_type == OUTAGE_TYPE_PLANNED:
-            description = PLANNED_WORKS_DESCRIPTION
-        events.append(
-            DtekOutageEvent(
-                start=start,
-                end=end,
-                outage_type=outage_type,
-                description=description,
-                group=group,
+        for hour in sorted(hours):
+            off = SCHEDULE_OFF_MINUTES.get(hours[hour])
+            if off is None or not 1 <= hour <= 24:
+                continue
+            slot = day + timedelta(hours=hour - 1)
+            start = slot + timedelta(minutes=off[0])
+            end = slot + timedelta(minutes=off[1])
+            if events and events[-1].end == start:
+                events[-1] = DtekOutageEvent(
+                    start=events[-1].start,
+                    end=end,
+                    outage_type=OUTAGE_TYPE_SCHEDULE,
+                    description=SCHEDULE_OUTAGE_DESCRIPTION,
+                    group=key,
+                )
+                continue
+            events.append(
+                DtekOutageEvent(
+                    start=start,
+                    end=end,
+                    outage_type=OUTAGE_TYPE_SCHEDULE,
+                    description=SCHEDULE_OUTAGE_DESCRIPTION,
+                    group=key,
+                )
             )
-        )
-
     return events
 
 
@@ -465,20 +609,37 @@ class DtekApiClient:
         session: aiohttp.ClientSession,
         base_url: str = "https://www.dtek-dnem.com.ua",
         cabinet_base_url: str = "https://ok.dtek-dnem.com.ua",
+        csrf_cookie: str | None = None,
     ) -> None:
         """Initialize the DTEK API client."""
         self._session = session
         self._base_url = base_url.rstrip("/")
         self._cabinet_base_url = cabinet_base_url.rstrip("/")
+        self._csrf_cookie = csrf_cookie
+        self._csrf_cookie_token = csrf_token_from_cookie(csrf_cookie) if csrf_cookie else None
         self._csrf_token: str | None = None
         self._streets_cache: dict[str, list[str]] | None = None
+        self._group_schedule: DtekGroupSchedule | None = None
         self._cabinet_token: str | None = None
         self._portal_cooldowns = _PORTAL_COOLDOWNS.setdefault(session, {})
+        self._last_successful_portal_response: float | None = None
+        self._successful_portal_requests_since_block = 0
+        self._portal_blocked_at: float | None = None
 
     @property
     def base_url(self) -> str:
         """Return current base URL."""
         return self._base_url
+
+    @property
+    def session(self) -> aiohttp.ClientSession:
+        """Return the HTTP session owned by this client."""
+        return self._session
+
+    @property
+    def has_csrf_cookie(self) -> bool:
+        """Return whether an explicit portal CSRF cookie is configured."""
+        return bool(self._csrf_cookie)
 
     def raise_if_portal_cooling_down(self) -> None:
         """Reject requests locally while this session's portal is cooling down."""
@@ -491,22 +652,121 @@ class DtekApiClient:
             raise DtekRateLimitError(f"{cooldown.reason}; portal requests paused for another {remaining} seconds")
         del self._portal_cooldowns[self._base_url]
 
-    def _raise_portal_blocked(self, reason: str) -> NoReturn:
+    @staticmethod
+    def _logged_ajax_method(data: dict[str, Any] | None) -> str | None:
+        """Return the safe method field used to identify a portal AJAX request."""
+        if data is None:
+            return None
+        value = data.get("method")
+        return value if isinstance(value, str) and value in _SAFE_AJAX_METHODS else None
+
+    @staticmethod
+    def _incapsula_incident_id(text: str) -> str | None:
+        """Extract a numeric Incapsula incident ID from known stub formats."""
+        match = _INCIDENT_ID_TEXT_PATTERN.search(text) or _INCIDENT_ID_URL_PATTERN.search(unquote(text))
+        return match.group(1) if match else None
+
+    def _log_portal_request(
+        self,
+        *,
+        method: str,
+        path: str,
+        ajax_method: str | None,
+        status: int | str,
+        started_at: float,
+        incident_id: str | None = None,
+    ) -> None:
+        """Log request metadata only; never include request or response content."""
+        fields = (
+            f"method={method} path={path} ajax_method={ajax_method or '-'} "
+            f"status={status} duration_ms={(monotonic() - started_at) * 1000:.1f}"
+        )
+        if incident_id:
+            fields += f" incapsula_incident_id={incident_id}"
+        _LOGGER.debug("DTEK portal request %s", fields)
+
+    def _record_portal_success(self, *, method: str, path: str, ajax_method: str | None) -> None:
+        """Track a successful portal response and report the first recovery once."""
+        now = monotonic()
+        if self._portal_blocked_at is not None:
+            _LOGGER.info(
+                "DTEK portal recovered after %.1f seconds: method=%s path=%s ajax_method=%s",
+                now - self._portal_blocked_at,
+                method,
+                path,
+                ajax_method or "-",
+            )
+            self._portal_blocked_at = None
+        self._last_successful_portal_response = now
+        self._successful_portal_requests_since_block += 1
+
+    def _raise_portal_blocked(
+        self,
+        reason: str,
+        *,
+        method: str,
+        path: str,
+        status: int,
+        ajax_method: str | None = None,
+        incapsula_retry: bool,
+    ) -> NoReturn:
         self._csrf_token = None
+        now = monotonic()
+        seconds_since_success = (
+            "never"
+            if self._last_successful_portal_response is None
+            else f"{now - self._last_successful_portal_response:.1f}"
+        )
+        successful_requests = self._successful_portal_requests_since_block
+        self._successful_portal_requests_since_block = 0
+        self._portal_blocked_at = now
         self._portal_cooldowns[self._base_url] = _PortalCooldown(
-            retry_at=monotonic() + PORTAL_BLOCK_COOLDOWN_SECONDS,
+            retry_at=now + PORTAL_BLOCK_COOLDOWN_SECONDS,
             reason=reason,
         )
-        _LOGGER.warning("%s; pausing portal requests for 15 minutes", reason)
+        _LOGGER.warning(
+            "%s; pausing portal requests for 15 minutes "
+            "(method=%s path=%s ajax_method=%s status=%s incapsula_retry=%s csrf_cookie=%s "
+            "seconds_since_success=%s successful_requests_since_block=%s)",
+            reason,
+            method,
+            path,
+            ajax_method or "-",
+            status,
+            str(incapsula_retry).lower(),
+            "yes" if self._csrf_cookie else "no",
+            seconds_since_success,
+            successful_requests,
+        )
         raise DtekRateLimitError(f"{reason}; portal requests paused for 15 minutes")
 
-    def _check_portal_challenge(self, text: str) -> None:
-        if (
+    @staticmethod
+    def _is_portal_challenge(text: str) -> bool:
+        return bool(
             INCAPSULA_RESOURCE_PATTERN.search(text)
             and not CSRF_META_PATTERN.search(text)
             and not CSRF_JS_PATTERN.search(text)
-        ):
-            self._raise_portal_blocked("DTEK portal returned an Incapsula security page instead of portal data")
+        )
+
+    def _check_portal_challenge(
+        self,
+        text: str,
+        *,
+        method: str,
+        path: str,
+        status: int,
+        ajax_method: str | None,
+        incapsula_retry: bool,
+    ) -> None:
+        if self._is_portal_challenge(text):
+            self._raise_portal_blocked(
+                "DTEK portal returned an Incapsula security page instead of portal data",
+                method=method,
+                path=path,
+                status=status,
+                ajax_method=ajax_method,
+                incapsula_retry=incapsula_retry,
+            )
 
     def _cabinet_headers(self, token: str | None = None) -> dict[str, str]:
         """Return headers for cabinet REST calls."""
@@ -521,37 +781,85 @@ class DtekApiClient:
             headers["Authorization"] = f"Bearer {token}"
         return headers
 
-    async def async_ensure_csrf_token(self, force_refresh: bool = False) -> str:
+    async def async_ensure_csrf_token(self, force_refresh: bool = False, *, retry_challenge: bool = True) -> str:
         """Fetch the shutdowns page to obtain session cookies and CSRF token."""
         self.raise_if_portal_cooling_down()
+        if self._csrf_cookie:
+            if not self._csrf_cookie_token:
+                raise DtekCsrfError("Configured DTEK CSRF cookie is invalid")
+            return mask_csrf_token(self._csrf_cookie_token)
         if self._csrf_token and not force_refresh:
             return self._csrf_token
 
         url = f"{self._base_url}{SHUTDOWNS_PATH}"
         headers = {
-            "User-Agent": DEFAULT_USER_AGENT,
+            "User-Agent": PORTAL_USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
         }
-
+        started_at = monotonic()
+        status: int | str = "error"
+        request_logged = False
         try:
             async with self._session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                status = resp.status
+                issued_cookies = bool(resp.cookies)
+                text = await resp.text()
+                challenge = self._is_portal_challenge(text)
+                self._log_portal_request(
+                    method="GET",
+                    path=SHUTDOWNS_PATH,
+                    ajax_method=None,
+                    status=status,
+                    started_at=started_at,
+                    incident_id=self._incapsula_incident_id(text) if challenge or status in (403, 429) else None,
+                )
+                request_logged = True
                 if resp.status == 429:
-                    self._raise_portal_blocked("DTEK portal rate limit / WAF response (HTTP 429)")
+                    self._raise_portal_blocked(
+                        "DTEK portal rate limit / WAF response (HTTP 429)",
+                        method="GET",
+                        path=SHUTDOWNS_PATH,
+                        status=resp.status,
+                        incapsula_retry=not retry_challenge,
+                    )
+                if resp.status == 403 and retry_challenge and issued_cookies:
+                    return await self.async_ensure_csrf_token(force_refresh=True, retry_challenge=False)
                 if resp.status == 403:
                     self._raise_portal_blocked(
                         "DTEK portal denied the request with HTTP 403; the portal or its WAF may be blocking "
-                        "this connection"
+                        "this connection",
+                        method="GET",
+                        path=SHUTDOWNS_PATH,
+                        status=resp.status,
+                        incapsula_retry=not retry_challenge,
                     )
                 if resp.status >= 400:
                     raise DtekConnectionError(f"Failed to fetch DTEK portal: HTTP {resp.status}")
-
-                text = await resp.text()
         except (TimeoutError, aiohttp.ClientError) as err:
+            if not request_logged:
+                self._log_portal_request(
+                    method="GET",
+                    path=SHUTDOWNS_PATH,
+                    ajax_method=None,
+                    status=status,
+                    started_at=started_at,
+                )
             raise DtekConnectionError(f"Connection error while fetching DTEK portal: {err}") from err
 
         self.raise_if_portal_cooling_down()
-        self._check_portal_challenge(text)
+        if retry_challenge and issued_cookies and self._is_portal_challenge(text):
+            # First contact gets the Incapsula stub plus visid/incap_ses cookies;
+            # with those cookies the same request returns the real page.
+            return await self.async_ensure_csrf_token(force_refresh=True, retry_challenge=False)
+        self._check_portal_challenge(
+            text,
+            method="GET",
+            path=SHUTDOWNS_PATH,
+            status=int(status),
+            ajax_method=None,
+            incapsula_retry=not retry_challenge,
+        )
 
         # Extract CSRF token
         match = CSRF_META_PATTERN.search(text)
@@ -579,27 +887,35 @@ class DtekApiClient:
                 except Exception:
                     pass
 
+        self._record_portal_success(method="GET", path=SHUTDOWNS_PATH, ajax_method=None)
         return self._csrf_token
 
     async def _async_post_ajax(
         self,
         data: dict[str, Any],
         retry_count: int = 0,
+        incapsula_retry: bool = False,
     ) -> dict[str, Any]:
         """Send a stateful AJAX request with CSRF token and retries."""
         csrf_token = await self.async_ensure_csrf_token()
         self.raise_if_portal_cooling_down()
 
+        ajax_method = self._logged_ajax_method(data)
         url = f"{self._base_url}{AJAX_PATH}"
         headers = {
-            "User-Agent": DEFAULT_USER_AGENT,
+            "User-Agent": PORTAL_USER_AGENT,
             "X-Requested-With": "XMLHttpRequest",
             "X-CSRF-Token": csrf_token,
             "Origin": self._base_url,
             "Referer": f"{self._base_url}{SHUTDOWNS_PATH}",
             "Accept": "application/json, text/javascript, */*; q=0.01",
         }
+        if self._csrf_cookie:
+            headers["Cookie"] = f"{CSRF_COOKIE_NAME}={self._csrf_cookie}"
 
+        started_at = monotonic()
+        status: int | str = "error"
+        request_logged = False
         try:
             async with self._session.post(
                 url,
@@ -607,21 +923,56 @@ class DtekApiClient:
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=25),
             ) as resp:
+                status = resp.status
+                response_text = await resp.text()
+                challenge = self._is_portal_challenge(response_text)
+                self._log_portal_request(
+                    method="POST",
+                    path=AJAX_PATH,
+                    ajax_method=ajax_method,
+                    status=status,
+                    started_at=started_at,
+                    incident_id=(
+                        self._incapsula_incident_id(response_text) if challenge or status in (403, 429) else None
+                    ),
+                )
+                request_logged = True
                 if resp.status == 429:
-                    self._raise_portal_blocked("DTEK portal rate limit / WAF response (HTTP 429)")
+                    self._raise_portal_blocked(
+                        "DTEK portal rate limit / WAF response (HTTP 429)",
+                        method="POST",
+                        path=AJAX_PATH,
+                        status=resp.status,
+                        ajax_method=ajax_method,
+                        incapsula_retry=incapsula_retry,
+                    )
+
+                if resp.status == 403 and retry_count == 0 and resp.cookies:
+                    # Incapsula answers a client it has not seen yet with 403 and
+                    # issues visid_incap_*/incap_ses_* cookies. The session keeps
+                    # them, and the same request then reaches the portal.
+                    return await self._async_post_ajax(data, retry_count + 1, incapsula_retry=True)
 
                 if resp.status == 403:
                     self._raise_portal_blocked(
                         "DTEK portal denied the request with HTTP 403; the portal or its WAF may be blocking "
-                        "this connection"
+                        "this connection",
+                        method="POST",
+                        path=AJAX_PATH,
+                        status=resp.status,
+                        ajax_method=ajax_method,
+                        incapsula_retry=incapsula_retry,
                     )
+
+                if resp.status == 400 and self._csrf_cookie:
+                    raise DtekCsrfError("Configured DTEK CSRF cookie was rejected (HTTP 400)")
 
                 if resp.status in (401, 419):
                     # CSRF token might have expired, try refreshing once
                     if retry_count == 0:
                         _LOGGER.debug("CSRF token expired or rejected (HTTP %d), refreshing token", resp.status)
                         await self.async_ensure_csrf_token(force_refresh=True)
-                        return await self._async_post_ajax(data, retry_count + 1)
+                        return await self._async_post_ajax(data, retry_count + 1, incapsula_retry=incapsula_retry)
                     raise DtekCsrfError(f"CSRF validation failed with HTTP {resp.status}")
 
                 if resp.status >= 500:
@@ -629,28 +980,44 @@ class DtekApiClient:
                         backoff = (INITIAL_BACKOFF * (2**retry_count)) + random.uniform(0.1, 0.5)
                         _LOGGER.warning("DTEK server error %d, retrying in %.1f seconds", resp.status, backoff)
                         await asyncio.sleep(backoff)
-                        return await self._async_post_ajax(data, retry_count + 1)
+                        return await self._async_post_ajax(data, retry_count + 1, incapsula_retry=incapsula_retry)
                     raise DtekResponseError(f"DTEK server error HTTP {resp.status}")
 
                 if resp.status >= 400:
                     raise DtekResponseError(f"DTEK request failed with HTTP {resp.status}")
 
-                self._check_portal_challenge(await resp.text())
+                self._check_portal_challenge(
+                    response_text,
+                    method="POST",
+                    path=AJAX_PATH,
+                    status=resp.status,
+                    ajax_method=ajax_method,
+                    incapsula_retry=incapsula_retry,
+                )
 
                 try:
                     json_data = await resp.json(content_type=None)
                 except Exception as err:
-                    raw_text = await resp.text()
+                    raw_text = response_text
                     raise DtekResponseError(f"Failed to parse DTEK JSON response: {raw_text[:200]}") from err
 
+                self._record_portal_success(method="POST", path=AJAX_PATH, ajax_method=ajax_method)
                 return json_data
 
         except (TimeoutError, aiohttp.ClientError) as err:
+            if not request_logged:
+                self._log_portal_request(
+                    method="POST",
+                    path=AJAX_PATH,
+                    ajax_method=ajax_method,
+                    status=status,
+                    started_at=started_at,
+                )
             if retry_count < MAX_RETRIES:
                 backoff = (INITIAL_BACKOFF * (2**retry_count)) + random.uniform(0.1, 0.5)
                 _LOGGER.warning("DTEK connection error, retrying in %.1f seconds: %s", backoff, err)
                 await asyncio.sleep(backoff)
-                return await self._async_post_ajax(data, retry_count + 1)
+                return await self._async_post_ajax(data, retry_count + 1, incapsula_retry=incapsula_retry)
             raise DtekConnectionError(f"Connection failed to DTEK endpoint: {err}") from err
 
     async def async_get_streets(self, force_refresh: bool = False) -> dict[str, list[str]]:
@@ -707,6 +1074,18 @@ class DtekApiClient:
 
         data = await self._async_post_ajax(payload)
 
+        updated_at = None
+        update_timestamp = data.get("updateTimestamp")
+        if isinstance(update_timestamp, str):
+            try:
+                updated_at = datetime.strptime(update_timestamp, HOUSE_DATE_FORMAT).replace(tzinfo=DTEK_TIMEZONE)
+            except ValueError:
+                _LOGGER.debug("DTEK address update timestamp is malformed")
+        elif update_timestamp is not None:
+            _LOGGER.debug("DTEK address update timestamp is malformed")
+        else:
+            _LOGGER.debug("DTEK address update timestamp is missing")
+
         # Parse flags
         result_flag = bool(data.get("result", False))
         lookup_result = DtekAddressLookupResult(
@@ -719,6 +1098,7 @@ class DtekApiClient:
             show_user_group=bool(data.get("showUserGroup", False)),
             resolved_city=resolved_city,
             resolved_street=resolved_street,
+            updated_at=updated_at,
         )
 
         raw_houses = data.get("data")
@@ -752,48 +1132,37 @@ class DtekApiClient:
 
         return lookup_result
 
-    async def async_get_schedule(
-        self,
-        group: str | None = None,
-        city: str | None = None,
-        street: str | None = None,
-        house: str | None = None,
-    ) -> list[DtekOutageEvent]:
-        """Query legacy schedule methods for a group or address.
+    @property
+    def group_schedule(self) -> DtekGroupSchedule | None:
+        """Return the last queue schedule received from the portal."""
+        return self._group_schedule
 
-        These AJAX methods have been retired on the Dnipro portal, which now
-        answers "Unknown method!", so this is strictly best-effort for regions
-        that may still serve them. The authoritative source of outage windows
-        is the per-house payload of getHomeNum, parsed by parse_house_outage.
+    async def async_get_group_schedule(self) -> DtekGroupSchedule | None:
+        """Return the queue schedule, asking the portal only for changes.
+
+        Mirrors the shutdowns page, which polls checkDisconUpdate with the
+        version it already has and only receives a payload when it changed.
         """
-        events: list[DtekOutageEvent] = []
+        since = self._group_schedule.update if self._group_schedule else SCHEDULE_INITIAL_UPDATE
+        data = await self._async_post_ajax({"method": METHOD_CHECK_DISCON_UPDATE, "update": since})
+        if not isinstance(data, dict):
+            raise DtekResponseError("Unexpected checkDisconUpdate response")
 
-        for method in (METHOD_GET_PLAN, METHOD_GET_SCHEDULE, METHOD_GET_CURRENT_SCHEDULE, METHOD_GET_FACT):
-            payload: dict[str, Any] = {"method": method}
-            if group:
-                payload["group"] = group
-            if city:
-                payload["city"] = city
-            if street:
-                payload["street"] = street
-            if house:
-                payload["house"] = house
+        if data.get("result") and (schedule := parse_group_schedule(data)) is not None:
+            self._group_schedule = schedule
+        elif data.get("error"):
+            # Regions without the method answer {"result": false, "error": [...]}.
+            _LOGGER.debug("checkDisconUpdate is not available: %s", data.get("error"))
+        return self._group_schedule
 
-            try:
-                data = await self._async_post_ajax(payload)
-            except (DtekConnectionError, DtekCsrfError, DtekRateLimitError):
-                raise
-            except Exception as err:
-                _LOGGER.debug("Method %s not supported or returned error: %s", method, err)
-                continue
-
-            if not isinstance(data, dict) or not data.get("result"):
-                _LOGGER.debug("Method %s returned no usable payload: %s", method, str(data)[:200])
-                continue
-
-            events.extend(_parse_schedule_payload(data, group))
-
-        return _dedupe_events(events)
+    async def async_get_schedule(self, group: str | None = None) -> list[DtekOutageEvent]:
+        """Return the scheduled outage windows of a queue group."""
+        if not group:
+            return []
+        schedule = await self.async_get_group_schedule()
+        if schedule is None:
+            return []
+        return schedule_events_for_group(schedule, group)
 
     async def async_cabinet_authenticate(
         self,

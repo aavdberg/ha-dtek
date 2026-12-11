@@ -7,8 +7,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from homeassistant.components.sensor import SensorDeviceClass
+from homeassistant.const import EntityCategory
 from homeassistant.exceptions import HomeAssistantError
 
+import custom_components.dtek.coordinator as coordinator_module
 from custom_components.dtek.api.client import DTEK_TIMEZONE
 from custom_components.dtek.api.exceptions import DtekConnectionError
 from custom_components.dtek.api.models import DtekCabinetProfile, DtekOutageEvent, DtekState
@@ -71,6 +74,12 @@ def test_power_expected_binary_sensor() -> None:
 def test_dtek_sensors() -> None:
     """Test all sensor values."""
     now = datetime.now()
+    current_outage = DtekOutageEvent(
+        start=datetime.now(DTEK_TIMEZONE) - timedelta(minutes=10),
+        end=datetime.now(DTEK_TIMEZONE) + timedelta(hours=1),
+        outage_type="emergency",
+        description="House outage",
+    )
     next_outage = DtekOutageEvent(
         start=now + timedelta(hours=3),
         end=now + timedelta(hours=7),
@@ -81,7 +90,9 @@ def test_dtek_sensors() -> None:
     coordinator.data = DtekState(
         group="GPV1.2",
         power_expected=True,
+        current_outage=current_outage,
         next_outage=next_outage,
+        portal_data_updated=datetime(2026, 12, 10, 11, 6, tzinfo=DTEK_TIMEZONE),
     )
 
     sensors = {
@@ -96,8 +107,21 @@ def test_dtek_sensors() -> None:
 
     assert sensors["group"].native_value == "GPV1.2"
     assert sensors["next_outage"].native_value == next_outage.start
-    assert sensors["restore_time"].native_value is None
-    assert sensors["outage_reason"].native_value == "Substation maintenance"
+    assert sensors["restore_time"].native_value == current_outage.end
+    assert sensors["outage_reason"].native_value == "House outage"
+    assert sensors["schedule_updated"].native_value is None
+    assert sensors["schedule_updated"].extra_state_attributes == {"hourly_schedule": {}}
+    assert sensors["portal_data_updated"].native_value == coordinator.data.portal_data_updated
+    assert sensors["outage_start"].native_value == current_outage.start
+    assert sensors["last_update"].native_value == coordinator.data.last_updated
+    assert coordinator.data.last_updated.tzinfo is not None
+    assert all(
+        sensors[key].entity_description.device_class == SensorDeviceClass.TIMESTAMP
+        for key in ("portal_data_updated", "outage_start", "last_update", "schedule_updated")
+    )
+    assert sensors["last_update"].entity_description.entity_category == EntityCategory.DIAGNOSTIC
+    assert sensors["last_update"].entity_description.entity_registry_enabled_default is False
+    assert sensors["group"].extra_state_attributes is None
     # Cabinet-only entities are not part of the base set.
     assert "balance" not in sensors
     assert "customer_name" not in sensors
@@ -172,7 +196,9 @@ async def test_entity_availability_during_partial_update_and_recovery() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cabinet_enabled", [False, True])
 @pytest.mark.parametrize("had_events", [False, True])
-async def test_calendar_rejects_retained_state_after_failed_refresh(cabinet_enabled: bool, had_events: bool) -> None:
+async def test_calendar_rejects_retained_state_after_failed_refresh(
+    cabinet_enabled: bool, had_events: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A last-known successful state is not a current schedule after both sources fail."""
     now = datetime.now(DTEK_TIMEZONE)
     event = DtekOutageEvent(
@@ -182,8 +208,14 @@ async def test_calendar_rejects_retained_state_after_failed_refresh(cabinet_enab
         description="Test outage",
     )
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(
+    client.async_get_group_schedule = AsyncMock(
         side_effect=[[event] if had_events else [], DtekConnectionError("public portal down")]
+    )
+    schedule_events = coordinator_module.schedule_events_for_group
+    monkeypatch.setattr(
+        coordinator_module,
+        "schedule_events_for_group",
+        lambda schedule, group: schedule if isinstance(schedule, list) else schedule_events(schedule, group),
     )
     client.async_get_cabinet_profile = AsyncMock(
         side_effect=[DtekCabinetProfile(meter_serial="test_meter"), DtekConnectionError("cabinet down")]
@@ -341,7 +373,8 @@ async def test_cabinet_sensor_added_when_value_appears_later() -> None:
     await async_setup_entry(hass, _make_entry(coordinator), lambda e: added.extend(e))
 
     initial_keys = {s.entity_description.key for s in added}
-    assert initial_keys == {d.key for d in SENSOR_DESCRIPTIONS} | {"meter_serial", "meter_type"}
+    expected_base_keys = {d.key for d in SENSOR_DESCRIPTIONS} - {"portal_data_updated"}
+    assert initial_keys == expected_base_keys | {"meter_serial", "meter_type"}
 
     # The cabinet endpoint recovers on a later refresh.
     coordinator.data = DtekState(group="GPV1.2", balance=-12.5, customer_name="Тестенко Т.Т.")
@@ -359,6 +392,21 @@ async def test_cabinet_sensor_added_when_value_appears_later() -> None:
     assert len(keys) == len(set(keys))
     assert keys.count("meter_serial") == 1
     assert keys.count("meter_type") == 1
+
+
+@pytest.mark.asyncio
+async def test_portal_update_sensor_requires_configured_city_and_street() -> None:
+    from custom_components.dtek.coordinator import DtekDataUpdateCoordinator
+    from custom_components.dtek.sensor import async_setup_entry
+
+    coordinator = DtekDataUpdateCoordinator(
+        hass=MagicMock(), client=MagicMock(), group="GPV1.2", city="Synthetic City", street="Synthetic Street"
+    )
+    coordinator.data = DtekState(group="GPV1.2")
+    added: list[Any] = []
+    await async_setup_entry(MagicMock(), _make_entry(coordinator), lambda entities: added.extend(entities))
+
+    assert "portal_data_updated" in {entity.entity_description.key for entity in added}
 
 
 @pytest.mark.asyncio

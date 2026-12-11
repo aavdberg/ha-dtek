@@ -8,6 +8,7 @@ from typing import Any
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import (
@@ -19,28 +20,35 @@ from .api import (
     DtekCsrfError,
     DtekError,
     DtekRateLimitError,
+    extract_csrf_cookie,
     find_house_info,
     normalize_house_number,
 )
 from .api.new_portal import DtekNewPortalClient
+from .api.session import create_portal_session
 from .const import (
     CABINET_PORTAL_LEGACY,
     CABINET_PORTAL_NEW,
     CONF_ACCOUNT,
     CONF_CABINET_PORTAL,
     CONF_CITY,
+    CONF_CSRF_COOKIE,
     CONF_DSO,
     CONF_EIC,
     CONF_GROUP,
     CONF_HOUSE_NUMBER,
+    CONF_HOUSE_UPDATE_INTERVAL,
     CONF_PASSWORD,
     CONF_PHONE,
     CONF_STREET,
     CONF_UPDATE_INTERVAL,
     DEFAULT_DSO,
+    DEFAULT_HOUSE_UPDATE_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    MAX_HOUSE_UPDATE_INTERVAL_MINUTES,
     MAX_SCAN_INTERVAL_MINUTES,
+    MIN_HOUSE_UPDATE_INTERVAL_MINUTES,
     MIN_SCAN_INTERVAL_MINUTES,
     SUPPORTED_DSOS,
     cabinet_base_url_for_dso,
@@ -54,6 +62,27 @@ SETUP_MODE_ADDRESS = "address"
 SETUP_MODE_CABINET = "cabinet"
 SETUP_MODE_MANUAL = "manual"
 SETUP_MODE_NEW_CABINET = "new_cabinet"
+
+
+def _csrf_cookie_schema() -> Any:
+    """Return the optional multiline cookie paste field."""
+    return selector.TextSelector(selector.TextSelectorConfig(multiline=True))
+
+
+async def _validate_csrf_cookie(hass: Any, base_url: str, pasted: str, session: Any | None = None) -> str:
+    """Parse and validate a pasted portal cookie with one schedule-version request."""
+    cookie = extract_csrf_cookie(pasted)
+    if not cookie:
+        raise DtekCsrfError("No DTEK CSRF cookie was found in the supplied text")
+    owns_session = session is None
+    session = session or create_portal_session()
+    try:
+        client = DtekApiClient(session=session, base_url=base_url, csrf_cookie=cookie)
+        await client.async_get_group_schedule()
+        return cookie
+    finally:
+        if owns_session:
+            await session.close()
 
 
 class _AbortCabinetStep(Exception):
@@ -241,7 +270,38 @@ class DtekConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> config_entries.ConfigFlowResult:
         """Prompt for new credentials without changing account identity."""
+        if entry_data.get(CONF_CSRF_COOKIE):
+            if not entry_data.get(CONF_PHONE):
+                return await self.async_step_reauth_csrf()
+            try:
+                dso = entry_data.get(CONF_DSO, DEFAULT_DSO)
+                await _validate_csrf_cookie(self.hass, SUPPORTED_DSOS[dso]["base_url"], entry_data[CONF_CSRF_COOKIE])
+            except DtekCsrfError:
+                return await self.async_step_reauth_csrf()
+            except DtekError:
+                pass
         return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_csrf(self, user_input: dict[str, Any] | None = None) -> config_entries.ConfigFlowResult:
+        """Replace a rejected public portal CSRF cookie."""
+        entry = self._get_reauth_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            dso = entry.data.get(CONF_DSO, DEFAULT_DSO)
+            try:
+                cookie = await _validate_csrf_cookie(
+                    self.hass, SUPPORTED_DSOS[dso]["base_url"], user_input.get(CONF_CSRF_COOKIE, "")
+                )
+                return self.async_update_reload_and_abort(entry, data_updates={CONF_CSRF_COOKIE: cookie})
+            except DtekCsrfError:
+                errors["base"] = "invalid_csrf_cookie"
+            except DtekConnectionError:
+                errors["base"] = "cannot_connect"
+        return self.async_show_form(
+            step_id="reauth_csrf",
+            data_schema=vol.Schema({vol.Required(CONF_CSRF_COOKIE): _csrf_cookie_schema()}),
+            errors=errors,
+        )
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
@@ -307,11 +367,15 @@ class DtekConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._street = user_input[CONF_STREET].strip()
             self._house_number = user_input[CONF_HOUSE_NUMBER].strip()
 
-            session = async_get_clientsession(self.hass)
+            pasted_cookie = user_input.get(CONF_CSRF_COOKIE, "").strip()
+            session = create_portal_session()
             base_url = SUPPORTED_DSOS[self._dso]["base_url"]
-            client = DtekApiClient(session=session, base_url=base_url)
+            csrf_cookie = None
 
             try:
+                if pasted_cookie and self._dso == "dtek-dnem":
+                    csrf_cookie = await _validate_csrf_cookie(self.hass, base_url, pasted_cookie, session)
+                client = DtekApiClient(session=session, base_url=base_url, csrf_cookie=csrf_cookie)
                 lookup = await client.async_get_home_numbers(
                     city=self._city,
                     street=self._street,
@@ -354,23 +418,29 @@ class DtekConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             CONF_STREET: self._street,
                             CONF_HOUSE_NUMBER: self._house_number,
                             CONF_GROUP: self._group,
+                            **({CONF_CSRF_COOKIE: csrf_cookie} if csrf_cookie else {}),
                         },
                     )
 
+            except DtekCsrfError:
+                errors["base"] = "invalid_csrf_cookie"
             except DtekAddressNotFoundError:
                 errors["base"] = "address_not_found"
             except DtekConnectionError:
                 errors["base"] = "cannot_connect"
             except DtekError:
                 errors["base"] = "unknown"
+            finally:
+                await session.close()
 
-        schema = vol.Schema(
-            {
-                vol.Required(CONF_CITY, default=self._city or "м. Дніпро"): str,
-                vol.Required(CONF_STREET, default=self._street or "вул. Центральна"): str,
-                vol.Required(CONF_HOUSE_NUMBER, default=self._house_number or "1"): str,
-            }
-        )
+        fields: dict[Any, Any] = {
+            vol.Required(CONF_CITY, default=self._city or "м. Дніпро"): str,
+            vol.Required(CONF_STREET, default=self._street or "вул. Центральна"): str,
+            vol.Required(CONF_HOUSE_NUMBER, default=self._house_number or "1"): str,
+        }
+        if self._dso == "dtek-dnem":
+            fields[vol.Optional(CONF_CSRF_COOKIE)] = _csrf_cookie_schema()
+        schema = vol.Schema(fields)
 
         return self.async_show_form(
             step_id="address",
@@ -480,6 +550,23 @@ class DtekConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            csrf_cookie = None
+            pasted_cookie = user_input.get(CONF_CSRF_COOKIE, "").strip()
+            if pasted_cookie and self._dso == "dtek-dnem":
+                try:
+                    csrf_cookie = await _validate_csrf_cookie(
+                        self.hass, SUPPORTED_DSOS[self._dso]["base_url"], pasted_cookie
+                    )
+                except DtekCsrfError:
+                    errors["base"] = "invalid_csrf_cookie"
+                except DtekConnectionError:
+                    errors["base"] = "cannot_connect"
+            if errors:
+                return self.async_show_form(
+                    step_id="manual_group",
+                    data_schema=self._manual_group_schema(),
+                    errors=errors,
+                )
             group = user_input[CONF_GROUP].strip().upper()
             unique_id = f"{self._dso}_{group}".lower()
             await self.async_set_unique_id(unique_id)
@@ -493,20 +580,23 @@ class DtekConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 data={
                     CONF_DSO: self._dso,
                     CONF_GROUP: group,
+                    **({CONF_CSRF_COOKIE: csrf_cookie} if csrf_cookie else {}),
                 },
             )
 
-        schema = vol.Schema(
-            {
-                vol.Required(CONF_GROUP, default="GPV1.2"): str,
-            }
-        )
+        schema = self._manual_group_schema()
 
         return self.async_show_form(
             step_id="manual_group",
             data_schema=schema,
             errors=errors,
         )
+
+    def _manual_group_schema(self) -> vol.Schema:
+        fields: dict[Any, Any] = {vol.Required(CONF_GROUP, default="GPV1.2"): str}
+        if self._dso == "dtek-dnem":
+            fields[vol.Optional(CONF_CSRF_COOKIE)] = _csrf_cookie_schema()
+        return vol.Schema(fields)
 
     @staticmethod
     @callback
@@ -530,7 +620,18 @@ class DtekOptionsFlow(config_entries.OptionsFlow):
     ) -> config_entries.ConfigFlowResult:
         """Manage options."""
         errors: dict[str, str] = {}
+        replacement_cookie: str | None = None
         if user_input is not None:
+            pasted_cookie = user_input.get(CONF_CSRF_COOKIE, "").strip()
+            if pasted_cookie:
+                dso = self._config_entry.data.get(CONF_DSO, DEFAULT_DSO)
+                try:
+                    cookie = await _validate_csrf_cookie(self.hass, SUPPORTED_DSOS[dso]["base_url"], pasted_cookie)
+                    replacement_cookie = cookie
+                except DtekCsrfError:
+                    errors["base"] = "invalid_csrf_cookie"
+                except DtekConnectionError:
+                    errors["base"] = "cannot_connect"
             current_portal = self._config_entry.options.get(
                 CONF_CABINET_PORTAL, self._config_entry.data.get(CONF_CABINET_PORTAL, CABINET_PORTAL_LEGACY)
             )
@@ -566,30 +667,53 @@ class DtekOptionsFlow(config_entries.OptionsFlow):
                     finally:
                         await client.async_close()
             if not errors:
+                data_updates = {}
                 if portal == CABINET_PORTAL_NEW and user_input.get(CONF_PASSWORD):
+                    data_updates[CONF_PASSWORD] = password
+                if replacement_cookie:
+                    data_updates[CONF_CSRF_COOKIE] = replacement_cookie
+                if data_updates:
                     self.hass.config_entries.async_update_entry(
-                        self._config_entry, data={**self._config_entry.data, CONF_PASSWORD: password}
+                        self._config_entry, data={**self._config_entry.data, **data_updates}
                     )
                 return self.async_create_entry(
-                    title="", data={key: value for key, value in user_input.items() if key != CONF_PASSWORD}
+                    title="",
+                    data={
+                        key: value for key, value in user_input.items() if key not in (CONF_PASSWORD, CONF_CSRF_COOKIE)
+                    },
                 )
 
         current_interval = self._config_entry.options.get(
             CONF_UPDATE_INTERVAL,
             int(DEFAULT_SCAN_INTERVAL.total_seconds() / 60),
         )
-
-        schema = vol.Schema(
-            {
+        fields = {
+            vol.Required(
+                CONF_UPDATE_INTERVAL,
+                default=current_interval,
+            ): vol.All(
+                vol.Coerce(int),
+                vol.Range(min=MIN_SCAN_INTERVAL_MINUTES, max=MAX_SCAN_INTERVAL_MINUTES),
+            ),
+        }
+        has_address = self._config_entry.data.get(CONF_CITY) and self._config_entry.data.get(CONF_STREET)
+        if has_address or self._config_entry.data.get(CONF_PHONE):
+            current_house_interval = self._config_entry.options.get(
+                CONF_HOUSE_UPDATE_INTERVAL,
+                int(DEFAULT_HOUSE_UPDATE_INTERVAL.total_seconds() / 60),
+            )
+            fields[
                 vol.Required(
-                    CONF_UPDATE_INTERVAL,
-                    default=current_interval,
-                ): vol.All(
-                    vol.Coerce(int),
-                    vol.Range(min=MIN_SCAN_INTERVAL_MINUTES, max=MAX_SCAN_INTERVAL_MINUTES),
-                ),
-            }
-        )
+                    CONF_HOUSE_UPDATE_INTERVAL,
+                    default=current_house_interval,
+                )
+            ] = vol.All(
+                vol.Coerce(int),
+                vol.Range(min=MIN_HOUSE_UPDATE_INTERVAL_MINUTES, max=MAX_HOUSE_UPDATE_INTERVAL_MINUTES),
+            )
+        schema = vol.Schema(fields)
+        if self._config_entry.data.get(CONF_DSO, DEFAULT_DSO) == "dtek-dnem":
+            schema = schema.extend({vol.Optional(CONF_CSRF_COOKIE): _csrf_cookie_schema()})
         if (
             self._config_entry.data.get(CONF_PHONE)
             and self._config_entry.data.get(CONF_DSO, DEFAULT_DSO) == "dtek-dnem"
@@ -597,6 +721,7 @@ class DtekOptionsFlow(config_entries.OptionsFlow):
             current_portal = self._config_entry.options.get(
                 CONF_CABINET_PORTAL, self._config_entry.data.get(CONF_CABINET_PORTAL, CABINET_PORTAL_LEGACY)
             )
+
             schema = schema.extend(
                 {
                     vol.Required(CONF_CABINET_PORTAL, default=current_portal): vol.In(

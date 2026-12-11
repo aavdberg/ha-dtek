@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -12,19 +13,28 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .api import (
     DTEK_TIMEZONE,
+    DtekAddressLookupResult,
     DtekApiClient,
     DtekAuthError,
     DtekCabinetProfile,
     DtekConnectionError,
+    DtekCsrfError,
     DtekError,
     DtekOutageEvent,
     DtekRateLimitError,
     DtekState,
     ensure_dtek_timezone,
     find_house_info,
+    hourly_schedule_for_group,
     parse_house_outage,
+    schedule_events_for_group,
 )
-from .const import CABINET_DEFAULT_SITE, DEFAULT_SCAN_INTERVAL
+from .const import (
+    CABINET_DEFAULT_SITE,
+    DEFAULT_HOUSE_UPDATE_INTERVAL,
+    DEFAULT_SCAN_INTERVAL,
+    PORTAL_REQUEST_SPACING,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -84,6 +94,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
         cabinet_customer_name: str | None = None,
         cabinet_site: str = CABINET_DEFAULT_SITE,
         update_interval: timedelta = DEFAULT_SCAN_INTERVAL,
+        house_update_interval: timedelta = DEFAULT_HOUSE_UPDATE_INTERVAL,
     ) -> None:
         """Initialize coordinator."""
         super().__init__(
@@ -104,6 +115,16 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
         self.cabinet_site = cabinet_site
         self._last_cabinet_profile: DtekCabinetProfile | None = None
         self._cabinet_refresh_succeeded = False
+        self.house_update_interval = house_update_interval
+        self._cached_house_lookup: DtekAddressLookupResult | None = None
+        self._cached_house_lookup_address: tuple[str, str] | None = None
+        self._last_house_lookup_success: datetime | None = None
+        self._house_lookup_force_generation = 0
+        self._completed_house_lookup_force_generation = 0
+
+    def force_next_house_lookup(self) -> None:
+        """Fetch address-specific outage data on the next coordinator update."""
+        self._house_lookup_force_generation += 1
 
     async def _async_fetch_cabinet_profile(self) -> DtekCabinetProfile | None:
         """Fetch cabinet details, keeping the update alive if the cabinet is down."""
@@ -158,7 +179,11 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
 
         outage_data_available = True
         try:
-            flags, events = await self._async_fetch_outages(profile)
+            flags, events, house_events, portal_data_updated = await self._async_fetch_outages(profile)
+        except DtekCsrfError as err:
+            if self.client.has_csrf_cookie:
+                raise ConfigEntryAuthFailed("DTEK portal rejected the saved CSRF cookie; please reconnect") from err
+            raise UpdateFailed(f"DTEK API error: {err}") from err
         except DtekError as err:
             if not self._cabinet_refresh_succeeded:
                 if isinstance(err, DtekRateLimitError):
@@ -168,8 +193,9 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
                 raise UpdateFailed(f"DTEK API error: {err}") from err
             _LOGGER.warning("DTEK outage data unavailable; cabinet data remains available (%s)", type(err).__name__)
             outage_data_available = False
-            flags, events = {}, []
+            flags, events, house_events, portal_data_updated = {}, [], [], None
 
+        schedule = self.client.group_schedule if outage_data_available else None
         now = datetime.now(DTEK_TIMEZONE)
         current_outage = None
         next_outage = None
@@ -177,7 +203,14 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
         upcoming = [e for e in events if e.end > now]
         upcoming.sort(key=lambda e: e.start)
 
+        for event in house_events:
+            if event.start <= now < event.end:
+                current_outage = event
+                break
+
         for event in upcoming:
+            if current_outage is not None:
+                break
             if event.start <= now < event.end:
                 current_outage = event
                 break
@@ -194,6 +227,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
             next_outage=next_outage,
             events=events,
             last_updated=now,
+            portal_data_updated=portal_data_updated,
             flags=flags,
             balance=profile.balance if profile else None,
             customer_name=(profile.customer_name if profile else None) or self.cabinet_customer_name,
@@ -205,20 +239,44 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
             object_type=profile.object_type if profile else None,
             cabinet_authenticated=bool(self.cabinet_token),
             outage_data_available=outage_data_available,
+            schedule_updated=schedule.updated_at if schedule else None,
+            hourly_schedule=hourly_schedule_for_group(schedule, self.group) if schedule else {},
         )
 
     async def _async_fetch_outages(
         self, profile: DtekCabinetProfile | None
-    ) -> tuple[dict[str, bool], list[DtekOutageEvent]]:
+    ) -> tuple[dict[str, bool], list[DtekOutageEvent], list[DtekOutageEvent], datetime | None]:
         """Fetch public outage data independently from cabinet metadata."""
         self.client.raise_if_portal_cooling_down()
         flags: dict[str, bool] = {}
         house_events: list[DtekOutageEvent] = []
+        portal_data_updated = None
+        group_schedule = await self.client.async_get_group_schedule()
         if self.city and self.street:
-            lookup_result = await self.client.async_get_home_numbers(
-                city=self.city,
-                street=self.street,
+            lookup_address = (self.city, self.street)
+            now = datetime.now(DTEK_TIMEZONE)
+            force_generation = self._house_lookup_force_generation
+            lookup_due = (
+                force_generation > self._completed_house_lookup_force_generation
+                or self._cached_house_lookup is None
+                or self._cached_house_lookup_address != lookup_address
+                or self._last_house_lookup_success is None
+                or now - self._last_house_lookup_success >= self.house_update_interval - timedelta(seconds=30)
             )
+            if lookup_due:
+                await asyncio.sleep(PORTAL_REQUEST_SPACING.total_seconds())
+                lookup_result = await self.client.async_get_home_numbers(
+                    city=lookup_address[0], street=lookup_address[1]
+                )
+                self._cached_house_lookup = lookup_result
+                self._cached_house_lookup_address = lookup_address
+                self._last_house_lookup_success = datetime.now(DTEK_TIMEZONE)
+                self._completed_house_lookup_force_generation = force_generation
+            else:
+                lookup_result = self._cached_house_lookup
+                age = (now - self._last_house_lookup_success).total_seconds()
+                _LOGGER.debug("Skipping DTEK house lookup; cached result age=%.1f seconds", age)
+
             flags = {
                 "show_cur_outage_param": lookup_result.show_cur_outage_param,
                 "show_cur_schedule": lookup_result.show_cur_schedule,
@@ -227,6 +285,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
                 "show_table_fact": lookup_result.show_table_fact,
                 "show_user_group": lookup_result.show_user_group,
             }
+            portal_data_updated = lookup_result.updated_at
             house_info = find_house_info(lookup_result.houses, self.house_number)
             if house_info is not None:
                 if not (profile and profile.group) and house_info.group and house_info.group != self.group:
@@ -238,10 +297,5 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
             else:
                 _LOGGER.debug("Configured house not present in DTEK address list")
 
-        events = await self.client.async_get_schedule(
-            group=self.group,
-            city=self.city,
-            street=self.street,
-            house=self.house_number,
-        )
-        return flags, _merge_events(house_events, events)
+        events = schedule_events_for_group(group_schedule, self.group) if group_schedule else []
+        return flags, _merge_events(house_events, events), house_events, portal_data_updated

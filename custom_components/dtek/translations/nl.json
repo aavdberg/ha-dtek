@@ -15,15 +15,19 @@
         "data": {
           "city": "Plaats / Gemeente",
           "street": "Straat",
-          "house_number": "Huisnummer"
-        }
+          "house_number": "Huisnummer",
+          "csrf_cookie": "Portaltoegang (optioneel)"
+        },
+        "data_description": {"csrf_cookie": "Open the outages page in a browser, DevTools → Network → any `ajax` request → Copy as cURL, paste here."}
       },
       "manual_group": {
         "title": "Handmatige groepselectie",
         "description": "Voer uw DTEK stabilisatieschema-groep in (bijv. GPV1.2).",
         "data": {
-          "group": "Groep / Queue"
-        }
+          "group": "Groep / Queue",
+          "csrf_cookie": "Portaltoegang (optioneel)"
+        },
+        "data_description": {"csrf_cookie": "Open the outages page in a browser, DevTools → Network → any `ajax` request → Copy as cURL, paste here."}
       },
       "new_cabinet": {
         "title": "Nieuw DTEK-portaal (Dnipro)",
@@ -40,6 +44,12 @@
         "description": "Vul uw telefoonnummer en wachtwoord voor het Persoonlijk Kabinet van het gekozen portaal in. Alleen deze inloggegevens worden bijgewerkt; uw gekoppelde account en configuratie blijven behouden.",
         "data": {"phone": "Telefoonnummer", "password": "Wachtwoord"}
       },
+      "reauth_csrf": {
+        "title": "DTEK-portaaltoegang opnieuw verbinden",
+        "description": "Plak een nieuw browserverzoek van de storingenpagina.",
+        "data": {"csrf_cookie": "Portaltoegang"},
+        "data_description": {"csrf_cookie": "Open the outages page in a browser, DevTools → Network → any `ajax` request → Copy as cURL, paste here."}
+      },
       "cabinet": {
         "title": "DTEK Persoonlijk Kabinet Login",
         "description": "Log in met uw DTEK Persoonlijk Kabinet telefoonnummer en wachtwoord.",
@@ -54,6 +64,7 @@
       "cannot_connect": "Kan geen verbinding maken met het DTEK-portaal. Controleer uw internetverbinding.",
       "invalid_auth": "Ongeldig telefoonnummer of wachtwoord voor DTEK Persoonlijk Kabinet.",
       "address_not_found": "Plaats of straat niet gevonden op het DTEK-portaal.",
+      "invalid_csrf_cookie": "De portalcookie is niet geaccepteerd. Kopieer een nieuw verzoek van de storingenpagina.",
       "house_not_found": "Huisnummer niet gevonden in de DTEK-straatlijst.",
       "no_account": "Het DTEK Persoonlijk Kabinet gaf geen account terug voor deze login. Controleer je account in het DTEK-portaal en probeer het opnieuw.",
       "no_group": "De afschakelgroep (GPV) kon niet worden bepaald voor dit account. Probeer het later opnieuw of voer de groep handmatig in.",
@@ -72,8 +83,11 @@
         "data": {
           "cabinet_portal": "Accountportaal",
           "password": "Nieuw portaalwachtwoord (alleen indien gewijzigd)",
-          "update_interval": "Update-interval (minuten)"
-        }
+          "update_interval": "Schema controle-interval (minuten)",
+          "house_update_interval": "Interval huisstatus (minuten)",
+          "csrf_cookie": "Portaltoegang vervangen (optioneel)"
+        },
+        "data_description": {"csrf_cookie": "Open the outages page in a browser, DevTools → Network → any `ajax` request → Copy as cURL, paste here."}
       }
     },
     "error": {
@@ -108,6 +122,18 @@
       },
       "group": {
         "name": "Stroomgroep"
+      },
+      "schedule_updated": {
+        "name": "Schema bijgewerkt"
+      },
+      "portal_data_updated": {
+        "name": "Informatie bijgewerkt"
+      },
+      "outage_start": {
+        "name": "Starttijd"
+      },
+      "last_update": {
+        "name": "Laatst bijgewerkt"
       },
       "balance": {
         "name": "Accountsaldo"

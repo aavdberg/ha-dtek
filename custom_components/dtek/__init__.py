@@ -8,25 +8,28 @@ from datetime import timedelta
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import DtekApiClient, DtekAuthError, DtekError, DtekRateLimitError
 from .api.new_portal import DtekNewPortalClient
+from .api.session import create_portal_session
 from .const import (
     CABINET_PORTAL_LEGACY,
     CABINET_PORTAL_NEW,
     CONF_ACCOUNT,
     CONF_CABINET_PORTAL,
     CONF_CITY,
+    CONF_CSRF_COOKIE,
     CONF_DSO,
     CONF_EIC,
     CONF_GROUP,
     CONF_HOUSE_NUMBER,
+    CONF_HOUSE_UPDATE_INTERVAL,
     CONF_PASSWORD,
     CONF_PHONE,
     CONF_STREET,
     CONF_UPDATE_INTERVAL,
     DEFAULT_DSO,
+    DEFAULT_HOUSE_UPDATE_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     PLATFORMS,
     SUPPORTED_DSOS,
@@ -66,24 +69,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: DtekConfigEntry) -> bool
     if portal == CABINET_PORTAL_NEW and dso != "dtek-dnem":
         raise ConfigEntryNotReady("New DTEK portal support is currently limited to Dnipro")
     client_class = DtekNewPortalClient if portal == CABINET_PORTAL_NEW else DtekApiClient
+    session = create_portal_session()
     client = client_class(
-        session=async_get_clientsession(hass),
+        session=session,
         base_url=SUPPORTED_DSOS.get(dso, {}).get("base_url", "https://www.dtek-dnem.com.ua"),
         cabinet_base_url=cabinet_base_url_for_dso(dso),
+        csrf_cookie=entry.data.get(CONF_CSRF_COOKIE),
     )
     completed = False
     try:
         completed = await _async_setup_with_client(hass, entry, client)
-        if completed and isinstance(client, DtekNewPortalClient):
+        if completed:
 
             async def _async_close_on_stop(event: Event) -> None:
-                await client.async_close()
+                await session.close()
+                if isinstance(client, DtekNewPortalClient):
+                    await client.async_close()
 
             entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_close_on_stop))
         return completed
     finally:
-        if not completed and isinstance(client, DtekNewPortalClient):
-            await client.async_close()
+        if not completed:
+            await session.close()
+            if isinstance(client, DtekNewPortalClient):
+                await client.async_close()
 
 
 async def _async_setup_with_client(hass: HomeAssistant, entry: DtekConfigEntry, client: DtekApiClient) -> bool:
@@ -135,6 +144,11 @@ async def _async_setup_with_client(hass: HomeAssistant, entry: DtekConfigEntry, 
         int(DEFAULT_SCAN_INTERVAL.total_seconds() / 60),
     )
     scan_interval = timedelta(minutes=interval_minutes)
+    house_interval_minutes = entry.options.get(
+        CONF_HOUSE_UPDATE_INTERVAL,
+        int(DEFAULT_HOUSE_UPDATE_INTERVAL.total_seconds() / 60),
+    )
+    house_update_interval = timedelta(minutes=house_interval_minutes)
 
     coordinator = DtekDataUpdateCoordinator(
         hass=hass,
@@ -149,6 +163,7 @@ async def _async_setup_with_client(hass: HomeAssistant, entry: DtekConfigEntry, 
         cabinet_customer_name=cabinet_customer_name,
         cabinet_site=cabinet_site,
         update_interval=scan_interval,
+        house_update_interval=house_update_interval,
     )
 
     await coordinator.async_config_entry_first_refresh()
@@ -189,8 +204,10 @@ async def _async_setup_with_client(hass: HomeAssistant, entry: DtekConfigEntry, 
 async def async_unload_entry(hass: HomeAssistant, entry: DtekConfigEntry) -> bool:
     """Unload a config entry."""
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unloaded and isinstance(entry.runtime_data.client, DtekNewPortalClient):
-        await entry.runtime_data.client.async_close()
+    if unloaded:
+        await entry.runtime_data.client.session.close()
+        if isinstance(entry.runtime_data.client, DtekNewPortalClient):
+            await entry.runtime_data.client.async_close()
     return unloaded
 
 

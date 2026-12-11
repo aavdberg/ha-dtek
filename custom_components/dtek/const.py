@@ -15,10 +15,12 @@ CONF_STREET: Final = "street"
 CONF_HOUSE_NUMBER: Final = "house_number"
 CONF_GROUP: Final = "group"
 CONF_UPDATE_INTERVAL: Final = "update_interval"
+CONF_HOUSE_UPDATE_INTERVAL: Final = "house_update_interval"
 CONF_PHONE: Final = "phone"
 CONF_PASSWORD: Final = "password"
 CONF_ACCOUNT: Final = "account"
 CONF_EIC: Final = "eic"
+CONF_CSRF_COOKIE: Final = "csrf_cookie"
 
 # Cabinet constants
 CABINET_BASE_URL: Final = "https://ok.dtek-dnem.com.ua"
@@ -28,10 +30,17 @@ CABINET_PORTAL_LEGACY: Final = "legacy"
 CABINET_PORTAL_NEW: Final = "new"
 
 # Defaults
-DEFAULT_SCAN_INTERVAL: Final = timedelta(minutes=15)
+# The page polls checkDisconUpdate about every 5 min and getHomeNum about every
+# 15 min; these defaults follow the portal. The house interval can go as low as
+# the schedule interval.
+DEFAULT_SCAN_INTERVAL: Final = timedelta(minutes=5)
 DEFAULT_DSO: Final = "dtek-dnem"
 MIN_SCAN_INTERVAL_MINUTES: Final = 5
 MAX_SCAN_INTERVAL_MINUTES: Final = 60
+DEFAULT_HOUSE_UPDATE_INTERVAL: Final = timedelta(minutes=15)
+MIN_HOUSE_UPDATE_INTERVAL_MINUTES: Final = 5
+MAX_HOUSE_UPDATE_INTERVAL_MINUTES: Final = 60
+PORTAL_REQUEST_SPACING: Final = timedelta(seconds=1)
 
 # Regional Distribution System Operators (DSOs)
 SUPPORTED_DSOS: Final[dict[str, dict[str, str]]] = {

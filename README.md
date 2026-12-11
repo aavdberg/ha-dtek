@@ -99,6 +99,18 @@ adding it as a custom repository first.
    - **Manual queue selection**: Directly enter your queue identifier (e.g. `GPV1.2`).
 5. Click **Submit**.
 
+### Public portal access (Dnipro)
+
+The Dnipro public portal can sometimes return an Incapsula security challenge to
+automated requests, preventing address and outage data from loading ([#28](https://github.com/aavdberg/ha-dtek/issues/28), [#29](https://github.com/aavdberg/ha-dtek/issues/29)).
+For **Automatic address lookup** or **Manual queue selection**, you can optionally
+provide **Portal access** during setup. Open the outages page in a browser, then
+in DevTools → Network select an `ajax` request and choose **Copy as cURL**. Paste
+the copied command into the field. The integration extracts and stores only the
+`_csrf-dtek-dnem` cookie; other cookies in the command are ignored. You can
+replace it later in the integration options. If the portal rejects the saved
+cookie, Home Assistant asks you to paste a fresh request during reauthentication.
+
 ### Personal Cabinet reauthentication
 
 If saved cabinet credentials are rejected, follow Home Assistant's
@@ -165,9 +177,13 @@ account/meter data can remain available while outage entities are unavailable.
 
 ### Polling and portal blocking
 
-The integration options use **minutes**, not seconds: the default polling interval
-is 15 minutes, adjustable from 5 to 60 minutes. This is separate from Home
-Assistant's automatic setup retries.
+The integration options use **minutes**, not seconds. The schedule check defaults
+to 5 minutes and the house status lookup to 15 minutes; both are adjustable from
+5 to 60 minutes. The defaults match how often the portal page itself polls. House
+status is fetched on the first schedule check after its interval has passed, so its
+actual period rounds up to a multiple of the schedule interval. The refresh button fetches
+both immediately. These intervals are separate from Home Assistant's automatic
+setup retries.
 
 If the public portal returns HTTP 403, HTTP 429, or a recognized Incapsula security
 page (sometimes with HTTP 200), ha-dtek pauses portal requests for **15 minutes**.
