@@ -11,6 +11,7 @@ from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import EntityCategory
 from homeassistant.exceptions import HomeAssistantError
 
+import custom_components.dtek.coordinator as coordinator_module
 from custom_components.dtek.api.client import DTEK_TIMEZONE
 from custom_components.dtek.api.exceptions import DtekConnectionError
 from custom_components.dtek.api.models import DtekCabinetProfile, DtekOutageEvent, DtekState
@@ -195,7 +196,9 @@ async def test_entity_availability_during_partial_update_and_recovery() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cabinet_enabled", [False, True])
 @pytest.mark.parametrize("had_events", [False, True])
-async def test_calendar_rejects_retained_state_after_failed_refresh(cabinet_enabled: bool, had_events: bool) -> None:
+async def test_calendar_rejects_retained_state_after_failed_refresh(
+    cabinet_enabled: bool, had_events: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A last-known successful state is not a current schedule after both sources fail."""
     now = datetime.now(DTEK_TIMEZONE)
     event = DtekOutageEvent(
@@ -205,8 +208,14 @@ async def test_calendar_rejects_retained_state_after_failed_refresh(cabinet_enab
         description="Test outage",
     )
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(
+    client.async_get_group_schedule = AsyncMock(
         side_effect=[[event] if had_events else [], DtekConnectionError("public portal down")]
+    )
+    schedule_events = coordinator_module.schedule_events_for_group
+    monkeypatch.setattr(
+        coordinator_module,
+        "schedule_events_for_group",
+        lambda schedule, group: schedule if isinstance(schedule, list) else schedule_events(schedule, group),
     )
     client.async_get_cabinet_profile = AsyncMock(
         side_effect=[DtekCabinetProfile(meter_serial="test_meter"), DtekConnectionError("cabinet down")]

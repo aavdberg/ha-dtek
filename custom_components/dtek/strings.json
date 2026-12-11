@@ -83,7 +83,8 @@
         "data": {
           "cabinet_portal": "Account portal",
           "password": "New portal password (only if changed)",
-          "update_interval": "Update interval (minutes)",
+          "update_interval": "Schedule check interval (minutes)",
+          "house_update_interval": "House status interval (minutes)",
           "csrf_cookie": "Replace portal access (optional)"
         },
         "data_description": {"csrf_cookie": "Open the outages page in a browser, DevTools → Network → any `ajax` request → Copy as cURL, paste here."}

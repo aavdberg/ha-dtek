@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
@@ -11,6 +12,7 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from custom_components.dtek import _async_persist_discovered_data, async_setup_entry, async_unload_entry
 from custom_components.dtek.api import DtekApiClient, DtekRateLimitError
 from custom_components.dtek.api.models import DtekCabinetProfile, DtekCabinetUser
+from custom_components.dtek.const import CONF_HOUSE_UPDATE_INTERVAL, CONF_UPDATE_INTERVAL
 from custom_components.dtek.coordinator import DtekDataUpdateCoordinator
 
 
@@ -142,3 +144,50 @@ async def test_setup_loads_cabinet_during_public_portal_cooldown(monkeypatch: py
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
     assert await async_unload_entry(hass, entry)
     assert session.close.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "schedule_minutes", "house_minutes"),
+    [
+        ({}, 5, 15),
+        ({CONF_UPDATE_INTERVAL: 30}, 30, 15),
+        ({CONF_UPDATE_INTERVAL: 10, CONF_HOUSE_UPDATE_INTERVAL: 25}, 10, 25),
+    ],
+)
+async def test_setup_passes_both_polling_intervals_to_coordinator(
+    options: dict[str, int], schedule_minutes: int, house_minutes: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = MagicMock()
+    client.raise_if_portal_cooling_down = MagicMock()
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.close = AsyncMock()
+    client.session = session
+    monkeypatch.setattr("custom_components.dtek.DtekApiClient", lambda **kwargs: client)
+    monkeypatch.setattr("custom_components.dtek.create_portal_session", lambda: session)
+
+    coordinator = MagicMock()
+    coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.group = "GPV1.2"
+    coordinator.city = "Synthetic City"
+    coordinator.street = "Synthetic Street"
+    coordinator.house_number = "1"
+    coordinator.cabinet_eic = None
+    coordinator_factory = MagicMock(return_value=coordinator)
+    monkeypatch.setattr("custom_components.dtek.DtekDataUpdateCoordinator", coordinator_factory)
+    hass = MagicMock()
+    hass.config_entries.async_forward_entry_setups = AsyncMock()
+    entry = MagicMock()
+    entry.data = {
+        "dso": "dtek-dnem",
+        "group": "GPV1.2",
+        "city": "Synthetic City",
+        "street": "Synthetic Street",
+        "house_number": "1",
+    }
+    entry.options = options
+
+    assert await async_setup_entry(hass, entry)
+
+    assert coordinator_factory.call_args.kwargs["update_interval"] == timedelta(minutes=schedule_minutes)
+    assert coordinator_factory.call_args.kwargs["house_update_interval"] == timedelta(minutes=house_minutes)

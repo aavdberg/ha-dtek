@@ -83,7 +83,8 @@
         "data": {
           "cabinet_portal": "Accountportaal",
           "password": "Nieuw portaalwachtwoord (alleen indien gewijzigd)",
-          "update_interval": "Update-interval (minuten)",
+          "update_interval": "Schema controle-interval (minuten)",
+          "house_update_interval": "Interval huisstatus (minuten)",
           "csrf_cookie": "Portaltoegang vervangen (optioneel)"
         },
         "data_description": {"csrf_cookie": "Open the outages page in a browser, DevTools → Network → any `ajax` request → Copy as cURL, paste here."}

@@ -23,11 +23,13 @@ from .const import (
     CONF_EIC,
     CONF_GROUP,
     CONF_HOUSE_NUMBER,
+    CONF_HOUSE_UPDATE_INTERVAL,
     CONF_PASSWORD,
     CONF_PHONE,
     CONF_STREET,
     CONF_UPDATE_INTERVAL,
     DEFAULT_DSO,
+    DEFAULT_HOUSE_UPDATE_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     PLATFORMS,
     SUPPORTED_DSOS,
@@ -142,6 +144,11 @@ async def _async_setup_with_client(hass: HomeAssistant, entry: DtekConfigEntry, 
         int(DEFAULT_SCAN_INTERVAL.total_seconds() / 60),
     )
     scan_interval = timedelta(minutes=interval_minutes)
+    house_interval_minutes = entry.options.get(
+        CONF_HOUSE_UPDATE_INTERVAL,
+        int(DEFAULT_HOUSE_UPDATE_INTERVAL.total_seconds() / 60),
+    )
+    house_update_interval = timedelta(minutes=house_interval_minutes)
 
     coordinator = DtekDataUpdateCoordinator(
         hass=hass,
@@ -156,6 +163,7 @@ async def _async_setup_with_client(hass: HomeAssistant, entry: DtekConfigEntry, 
         cabinet_customer_name=cabinet_customer_name,
         cabinet_site=cabinet_site,
         update_interval=scan_interval,
+        house_update_interval=house_update_interval,
     )
 
     await coordinator.async_config_entry_first_refresh()

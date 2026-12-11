@@ -37,14 +37,18 @@ from .const import (
     CONF_EIC,
     CONF_GROUP,
     CONF_HOUSE_NUMBER,
+    CONF_HOUSE_UPDATE_INTERVAL,
     CONF_PASSWORD,
     CONF_PHONE,
     CONF_STREET,
     CONF_UPDATE_INTERVAL,
     DEFAULT_DSO,
+    DEFAULT_HOUSE_UPDATE_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    MAX_HOUSE_UPDATE_INTERVAL_MINUTES,
     MAX_SCAN_INTERVAL_MINUTES,
+    MIN_HOUSE_UPDATE_INTERVAL_MINUTES,
     MIN_SCAN_INTERVAL_MINUTES,
     SUPPORTED_DSOS,
     cabinet_base_url_for_dso,
@@ -683,18 +687,31 @@ class DtekOptionsFlow(config_entries.OptionsFlow):
             CONF_UPDATE_INTERVAL,
             int(DEFAULT_SCAN_INTERVAL.total_seconds() / 60),
         )
-
-        schema = vol.Schema(
-            {
+        fields = {
+            vol.Required(
+                CONF_UPDATE_INTERVAL,
+                default=current_interval,
+            ): vol.All(
+                vol.Coerce(int),
+                vol.Range(min=MIN_SCAN_INTERVAL_MINUTES, max=MAX_SCAN_INTERVAL_MINUTES),
+            ),
+        }
+        has_address = self._config_entry.data.get(CONF_CITY) and self._config_entry.data.get(CONF_STREET)
+        if has_address or self._config_entry.data.get(CONF_PHONE):
+            current_house_interval = self._config_entry.options.get(
+                CONF_HOUSE_UPDATE_INTERVAL,
+                int(DEFAULT_HOUSE_UPDATE_INTERVAL.total_seconds() / 60),
+            )
+            fields[
                 vol.Required(
-                    CONF_UPDATE_INTERVAL,
-                    default=current_interval,
-                ): vol.All(
-                    vol.Coerce(int),
-                    vol.Range(min=MIN_SCAN_INTERVAL_MINUTES, max=MAX_SCAN_INTERVAL_MINUTES),
-                ),
-            }
-        )
+                    CONF_HOUSE_UPDATE_INTERVAL,
+                    default=current_house_interval,
+                )
+            ] = vol.All(
+                vol.Coerce(int),
+                vol.Range(min=MIN_HOUSE_UPDATE_INTERVAL_MINUTES, max=MAX_HOUSE_UPDATE_INTERVAL_MINUTES),
+            )
+        schema = vol.Schema(fields)
         if self._config_entry.data.get(CONF_DSO, DEFAULT_DSO) == "dtek-dnem":
             schema = schema.extend({vol.Optional(CONF_CSRF_COOKIE): _csrf_cookie_schema()})
         if (

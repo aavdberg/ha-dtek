@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -12,6 +13,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .api import (
     DTEK_TIMEZONE,
+    DtekAddressLookupResult,
     DtekApiClient,
     DtekAuthError,
     DtekCabinetProfile,
@@ -25,8 +27,14 @@ from .api import (
     find_house_info,
     hourly_schedule_for_group,
     parse_house_outage,
+    schedule_events_for_group,
 )
-from .const import CABINET_DEFAULT_SITE, DEFAULT_SCAN_INTERVAL
+from .const import (
+    CABINET_DEFAULT_SITE,
+    DEFAULT_HOUSE_UPDATE_INTERVAL,
+    DEFAULT_SCAN_INTERVAL,
+    PORTAL_REQUEST_SPACING,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -86,6 +94,7 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
         cabinet_customer_name: str | None = None,
         cabinet_site: str = CABINET_DEFAULT_SITE,
         update_interval: timedelta = DEFAULT_SCAN_INTERVAL,
+        house_update_interval: timedelta = DEFAULT_HOUSE_UPDATE_INTERVAL,
     ) -> None:
         """Initialize coordinator."""
         super().__init__(
@@ -106,6 +115,16 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
         self.cabinet_site = cabinet_site
         self._last_cabinet_profile: DtekCabinetProfile | None = None
         self._cabinet_refresh_succeeded = False
+        self.house_update_interval = house_update_interval
+        self._cached_house_lookup: DtekAddressLookupResult | None = None
+        self._cached_house_lookup_address: tuple[str, str] | None = None
+        self._last_house_lookup_success: datetime | None = None
+        self._house_lookup_force_generation = 0
+        self._completed_house_lookup_force_generation = 0
+
+    def force_next_house_lookup(self) -> None:
+        """Fetch address-specific outage data on the next coordinator update."""
+        self._house_lookup_force_generation += 1
 
     async def _async_fetch_cabinet_profile(self) -> DtekCabinetProfile | None:
         """Fetch cabinet details, keeping the update alive if the cabinet is down."""
@@ -232,11 +251,32 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
         flags: dict[str, bool] = {}
         house_events: list[DtekOutageEvent] = []
         portal_data_updated = None
+        group_schedule = await self.client.async_get_group_schedule()
         if self.city and self.street:
-            lookup_result = await self.client.async_get_home_numbers(
-                city=self.city,
-                street=self.street,
+            lookup_address = (self.city, self.street)
+            now = datetime.now(DTEK_TIMEZONE)
+            force_generation = self._house_lookup_force_generation
+            lookup_due = (
+                force_generation > self._completed_house_lookup_force_generation
+                or self._cached_house_lookup is None
+                or self._cached_house_lookup_address != lookup_address
+                or self._last_house_lookup_success is None
+                or now - self._last_house_lookup_success >= self.house_update_interval - timedelta(seconds=30)
             )
+            if lookup_due:
+                await asyncio.sleep(PORTAL_REQUEST_SPACING.total_seconds())
+                lookup_result = await self.client.async_get_home_numbers(
+                    city=lookup_address[0], street=lookup_address[1]
+                )
+                self._cached_house_lookup = lookup_result
+                self._cached_house_lookup_address = lookup_address
+                self._last_house_lookup_success = datetime.now(DTEK_TIMEZONE)
+                self._completed_house_lookup_force_generation = force_generation
+            else:
+                lookup_result = self._cached_house_lookup
+                age = (now - self._last_house_lookup_success).total_seconds()
+                _LOGGER.debug("Skipping DTEK house lookup; cached result age=%.1f seconds", age)
+
             flags = {
                 "show_cur_outage_param": lookup_result.show_cur_outage_param,
                 "show_cur_schedule": lookup_result.show_cur_schedule,
@@ -257,5 +297,5 @@ class DtekDataUpdateCoordinator(DataUpdateCoordinator[DtekState]):
             else:
                 _LOGGER.debug("Configured house not present in DTEK address list")
 
-        events = await self.client.async_get_schedule(group=self.group)
+        events = schedule_events_for_group(group_schedule, self.group) if group_schedule else []
         return flags, _merge_events(house_events, events), house_events, portal_data_updated

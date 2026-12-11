@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import voluptuous as vol
 
 from custom_components.dtek.api import (
     DtekAddressNotFoundError,
@@ -25,7 +26,8 @@ from custom_components.dtek.api.models import (
     DtekHouseInfo,
 )
 from custom_components.dtek.api.new_portal import DtekNewPortalClient
-from custom_components.dtek.config_flow import DtekConfigFlow, _validate_csrf_cookie
+from custom_components.dtek.config_flow import DtekConfigFlow, DtekOptionsFlow, _validate_csrf_cookie
+from custom_components.dtek.const import CONF_HOUSE_UPDATE_INTERVAL, CONF_UPDATE_INTERVAL
 
 
 def _make_cabinet_flow(user: object, profile: object) -> DtekConfigFlow:
@@ -529,6 +531,72 @@ async def test_reauth_updates_only_credentials_for_existing_dso(
         )
     else:
         clients["legacy"].async_get_cabinet_objects_info.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_options_flow_house_interval_default_and_range() -> None:
+    entry = MagicMock()
+    entry.data = {"dso": "dtek-oem", "city": "Synthetic City", "street": "Synthetic Street"}
+    entry.options = {}
+    flow = DtekOptionsFlow(entry)
+    flow.async_show_form = lambda **kwargs: kwargs
+
+    result = await flow.async_step_init()
+    schema = result["data_schema"]
+    defaults = {marker.schema: marker.default() for marker in schema.schema}
+    assert defaults[CONF_UPDATE_INTERVAL] == 5
+    assert defaults[CONF_HOUSE_UPDATE_INTERVAL] == 15
+
+    for value in (5, 60):
+        assert schema({CONF_UPDATE_INTERVAL: 5, CONF_HOUSE_UPDATE_INTERVAL: value})[CONF_HOUSE_UPDATE_INTERVAL] == value
+    with pytest.raises(vol.Invalid):
+        schema({CONF_UPDATE_INTERVAL: 5, CONF_HOUSE_UPDATE_INTERVAL: 4})
+    with pytest.raises(vol.Invalid):
+        schema({CONF_UPDATE_INTERVAL: 5, CONF_HOUSE_UPDATE_INTERVAL: 61})
+
+
+@pytest.mark.asyncio
+async def test_options_flow_preserves_schedule_interval_and_defaults_missing_house_interval() -> None:
+    entry = MagicMock()
+    entry.data = {"dso": "dtek-oem", "city": "Synthetic City", "street": "Synthetic Street"}
+    entry.options = {CONF_UPDATE_INTERVAL: 30}
+    flow = DtekOptionsFlow(entry)
+    flow.async_show_form = lambda **kwargs: kwargs
+
+    result = await flow.async_step_init()
+    defaults = {marker.schema: marker.default() for marker in result["data_schema"].schema}
+
+    assert defaults[CONF_UPDATE_INTERVAL] == 30
+    assert defaults[CONF_HOUSE_UPDATE_INTERVAL] == 15
+
+
+@pytest.mark.asyncio
+async def test_options_flow_hides_house_interval_without_city_and_street() -> None:
+    entry = MagicMock()
+    entry.data = {"dso": "dtek-oem"}
+    entry.options = {}
+    flow = DtekOptionsFlow(entry)
+    flow.async_show_form = lambda **kwargs: kwargs
+
+    result = await flow.async_step_init()
+
+    field_names = {marker.schema for marker in result["data_schema"].schema}
+    assert CONF_UPDATE_INTERVAL in field_names
+    assert CONF_HOUSE_UPDATE_INTERVAL not in field_names
+
+
+@pytest.mark.asyncio
+async def test_options_flow_shows_house_interval_for_cabinet_entry() -> None:
+    entry = MagicMock()
+    entry.data = {"dso": "dtek-oem", "phone": "synthetic-phone"}
+    entry.options = {}
+    flow = DtekOptionsFlow(entry)
+    flow.async_show_form = lambda **kwargs: kwargs
+
+    result = await flow.async_step_init()
+
+    field_names = {marker.schema for marker in result["data_schema"].schema}
+    assert CONF_HOUSE_UPDATE_INTERVAL in field_names
 
 
 @pytest.mark.asyncio

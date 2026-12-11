@@ -177,9 +177,13 @@ account/meter data can remain available while outage entities are unavailable.
 
 ### Polling and portal blocking
 
-The integration options use **minutes**, not seconds: the default polling interval
-is 15 minutes, adjustable from 5 to 60 minutes. This is separate from Home
-Assistant's automatic setup retries.
+The integration options use **minutes**, not seconds. The schedule check defaults
+to 5 minutes and the house status lookup to 15 minutes; both are adjustable from
+5 to 60 minutes. The defaults match how often the portal page itself polls. House
+status is fetched on the first schedule check after its interval has passed, so its
+actual period rounds up to a multiple of the schedule interval. The refresh button fetches
+both immediately. These intervals are separate from Home Assistant's automatic
+setup retries.
 
 If the public portal returns HTTP 403, HTTP 429, or a recognized Incapsula security
 page (sometimes with HTTP 200), ha-dtek pauses portal requests for **15 minutes**.

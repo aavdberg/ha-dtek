@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
+import custom_components.dtek.coordinator as coordinator_module
 from custom_components.dtek.api.client import DTEK_TIMEZONE, parse_group_schedule
 from custom_components.dtek.api.exceptions import DtekConnectionError, DtekCsrfError, DtekError, DtekRateLimitError
 from custom_components.dtek.api.models import (
@@ -16,7 +17,36 @@ from custom_components.dtek.api.models import (
     DtekHouseInfo,
     DtekOutageEvent,
 )
+from custom_components.dtek.button import DtekRefreshButton
 from custom_components.dtek.coordinator import DtekDataUpdateCoordinator, UpdateFailed
+
+
+class FrozenDateTime(datetime):
+    """Replaceable coordinator clock for polling interval tests."""
+
+    current = datetime(2026, 12, 11, 9, 0, tzinfo=DTEK_TIMEZONE)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+
+@pytest.fixture(autouse=True)
+def skip_portal_request_spacing(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Keep coordinator tests fast while allowing request-order assertions."""
+    sleep = AsyncMock()
+    monkeypatch.setattr("custom_components.dtek.coordinator.asyncio.sleep", sleep)
+    schedule_events = coordinator_module.schedule_events_for_group
+
+    def schedule_events_for_test_result(schedule, group: str):
+        if isinstance(schedule, list):
+            return schedule
+        if isinstance(schedule, dict):
+            return schedule.get(group, [])
+        return schedule_events(schedule, group)
+
+    monkeypatch.setattr(coordinator_module, "schedule_events_for_group", schedule_events_for_test_result)
+    return sleep
 
 
 @pytest.mark.asyncio
@@ -26,7 +56,7 @@ async def test_coordinator_cooldown_without_cabinet_data_keeps_update_failed() -
     client.raise_if_portal_cooling_down.side_effect = DtekRateLimitError("portal requests paused")
     client.async_get_cabinet_profile = AsyncMock(side_effect=DtekConnectionError("cabinet down"))
     client.async_get_home_numbers = AsyncMock()
-    client.async_get_schedule = AsyncMock()
+    client.async_get_group_schedule = AsyncMock()
     coordinator = DtekDataUpdateCoordinator(
         hass=MagicMock(),
         client=client,
@@ -40,7 +70,7 @@ async def test_coordinator_cooldown_without_cabinet_data_keeps_update_failed() -
     assert coordinator.data is None
     client.async_get_cabinet_profile.assert_awaited_once()
     client.async_get_home_numbers.assert_not_called()
-    client.async_get_schedule.assert_not_called()
+    client.async_get_group_schedule.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -55,14 +85,14 @@ async def test_cabinet_data_survives_public_portal_failure(
         return_value=DtekCabinetProfile(meter_serial="test_meter", balance=0.0)
     )
     client.async_get_home_numbers = AsyncMock(return_value=DtekAddressLookupResult(result=True))
-    client.async_get_schedule = AsyncMock(return_value=[])
+    client.async_get_group_schedule = AsyncMock(return_value=[])
     error = error_type("private_city private_street private_house private_response")
     if failure_stage == "cooldown":
         client.raise_if_portal_cooling_down.side_effect = error
     elif failure_stage == "address":
         client.async_get_home_numbers.side_effect = error
     else:
-        client.async_get_schedule.side_effect = error
+        client.async_get_group_schedule.side_effect = error
     coordinator = DtekDataUpdateCoordinator(
         hass=MagicMock(),
         client=client,
@@ -90,7 +120,9 @@ async def test_cabinet_data_survives_public_portal_failure(
     )
     if failure_stage == "cooldown":
         client.async_get_home_numbers.assert_not_awaited()
-        client.async_get_schedule.assert_not_awaited()
+        client.async_get_group_schedule.assert_not_awaited()
+    elif failure_stage == "schedule":
+        client.async_get_home_numbers.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -145,7 +177,7 @@ async def test_public_portal_recovers_after_partial_update() -> None:
         outage_type="emergency",
         description="Test outage",
     )
-    client.async_get_schedule = AsyncMock(return_value=[event])
+    client.async_get_group_schedule = AsyncMock(return_value=[event])
     coordinator = DtekDataUpdateCoordinator(
         hass=MagicMock(),
         client=client,
@@ -194,7 +226,7 @@ async def test_coordinator_update_data_with_address() -> None:
         description="Planned maintenance",
         group="GPV1.2",
     )
-    client.async_get_schedule = AsyncMock(return_value=[event])
+    client.async_get_group_schedule = AsyncMock(return_value=[event])
 
     coordinator = DtekDataUpdateCoordinator(
         hass=hass,
@@ -221,7 +253,7 @@ async def test_coordinator_carries_portal_data_updated_timestamp() -> None:
     timestamp = datetime(2026, 12, 10, 11, 6, tzinfo=DTEK_TIMEZONE)
     client = MagicMock()
     client.async_get_home_numbers = AsyncMock(return_value=DtekAddressLookupResult(result=True, updated_at=timestamp))
-    client.async_get_schedule = AsyncMock(return_value=[])
+    client.async_get_group_schedule = AsyncMock(return_value=[])
     state = await DtekDataUpdateCoordinator(
         MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street"
     )._async_update_data()
@@ -243,7 +275,7 @@ async def test_coordinator_active_outage_power_expected_false() -> None:
         description="Transformer repair",
         group="GPV1.2",
     )
-    client.async_get_schedule = AsyncMock(return_value=[active_outage])
+    client.async_get_group_schedule = AsyncMock(return_value=[active_outage])
 
     coordinator = DtekDataUpdateCoordinator(
         hass=hass,
@@ -276,7 +308,7 @@ async def test_active_house_outage_wins_over_schedule(house_starts_later: bool) 
     )
     client = MagicMock()
     client.async_get_home_numbers = AsyncMock(return_value=DtekAddressLookupResult(result=True, houses={"1": house}))
-    client.async_get_schedule = AsyncMock(return_value=[schedule])
+    client.async_get_group_schedule = AsyncMock(return_value=[schedule])
     coordinator = DtekDataUpdateCoordinator(
         MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street", house_number="1"
     )
@@ -303,11 +335,262 @@ async def test_schedule_is_current_after_house_outage_ends() -> None:
     )
     client = MagicMock()
     client.async_get_home_numbers = AsyncMock(return_value=DtekAddressLookupResult(result=True, houses={"1": house}))
-    client.async_get_schedule = AsyncMock(return_value=[schedule])
+    client.async_get_group_schedule = AsyncMock(return_value=[schedule])
     state = await DtekDataUpdateCoordinator(
         MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street", house_number="1"
     )._async_update_data()
     assert state.current_outage == schedule
+
+
+def _poll_test_lookup(*, start: str = "08:00 11.12.2026", end: str = "10:00 11.12.2026") -> DtekAddressLookupResult:
+    return DtekAddressLookupResult(
+        result=True,
+        show_cur_outage_param=True,
+        show_cur_schedule=True,
+        show_table_schedule=True,
+        houses={
+            "1": DtekHouseInfo(
+                house_num="1",
+                group="GPV1.2",
+                start_date=start,
+                end_date=end,
+                outage_type="2",
+                sub_type="Synthetic outage",
+            )
+        },
+        updated_at=datetime(2026, 12, 11, 8, 55, tzinfo=DTEK_TIMEZONE),
+    )
+
+
+def _freeze_coordinator_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    FrozenDateTime.current = datetime(2026, 12, 11, 9, 0, tzinfo=DTEK_TIMEZONE)
+    monkeypatch.setattr("custom_components.dtek.coordinator.datetime", FrozenDateTime)
+
+
+@pytest.mark.asyncio
+async def test_house_lookup_is_cached_until_due_and_requests_are_spaced(
+    monkeypatch: pytest.MonkeyPatch, skip_portal_request_spacing: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    _freeze_coordinator_time(monkeypatch)
+    lookup = _poll_test_lookup()
+    order: list[str] = []
+    client = MagicMock()
+
+    async def get_house_numbers(**kwargs):
+        order.append("house")
+        return lookup
+
+    async def get_schedule():
+        order.append("schedule")
+        return []
+
+    async def fake_sleep(seconds: float) -> None:
+        order.append("sleep")
+
+    client.async_get_home_numbers = AsyncMock(side_effect=get_house_numbers)
+    client.async_get_group_schedule = AsyncMock(side_effect=get_schedule)
+    skip_portal_request_spacing.side_effect = fake_sleep
+    coordinator = DtekDataUpdateCoordinator(
+        MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street", house_number="1"
+    )
+
+    first = await coordinator._async_update_data()
+    FrozenDateTime.current += timedelta(minutes=5)
+    with caplog.at_level("DEBUG", logger="custom_components.dtek.coordinator"):
+        second = await coordinator._async_update_data()
+
+    client.async_get_home_numbers.assert_awaited_once()
+    assert client.async_get_group_schedule.await_count == 2
+    assert order == ["schedule", "sleep", "house", "schedule"]
+    assert first.current_outage is not None
+    assert second.current_outage == first.current_outage
+    assert second.flags == first.flags
+    assert second.portal_data_updated == lookup.updated_at
+    assert "cached result age=300.0 seconds" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_house_group_selects_schedule_from_same_update() -> None:
+    """A group learned from house information selects that group's schedule immediately."""
+    now = datetime.now(DTEK_TIMEZONE)
+    old_group_event = DtekOutageEvent(
+        start=now + timedelta(hours=1),
+        end=now + timedelta(hours=2),
+        outage_type="planned",
+        description="Old queue",
+        group="GPV1.2",
+    )
+    selected_group_event = DtekOutageEvent(
+        start=now + timedelta(hours=3),
+        end=now + timedelta(hours=4),
+        outage_type="planned",
+        description="House-selected queue",
+        group="GPV1.3",
+    )
+    client = MagicMock()
+    client.async_get_group_schedule = AsyncMock(
+        return_value={"GPV1.2": [old_group_event], "GPV1.3": [selected_group_event]}
+    )
+    client.async_get_home_numbers = AsyncMock(
+        return_value=DtekAddressLookupResult(
+            result=True,
+            houses={"1": DtekHouseInfo(house_num="1", group="GPV1.3")},
+        )
+    )
+    coordinator = DtekDataUpdateCoordinator(
+        MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street", house_number="1"
+    )
+
+    state = await coordinator._async_update_data()
+
+    assert state.group == "GPV1.3"
+    assert state.events == [selected_group_event]
+
+
+@pytest.mark.asyncio
+async def test_house_lookup_tolerance_triggers_at_fourteen_minutes_forty_five_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _freeze_coordinator_time(monkeypatch)
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock(return_value=_poll_test_lookup())
+    client.async_get_group_schedule = AsyncMock(return_value=[])
+    coordinator = DtekDataUpdateCoordinator(
+        MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street"
+    )
+
+    await coordinator._async_update_data()
+    FrozenDateTime.current += timedelta(minutes=14, seconds=45)
+    await coordinator._async_update_data()
+
+    assert client.async_get_home_numbers.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_house_lookup_cache_is_invalidated_when_address_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    _freeze_coordinator_time(monkeypatch)
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock(return_value=_poll_test_lookup())
+    client.async_get_group_schedule = AsyncMock(return_value=[])
+    coordinator = DtekDataUpdateCoordinator(
+        MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street"
+    )
+
+    await coordinator._async_update_data()
+    coordinator.city = "Second Synthetic City"
+    FrozenDateTime.current += timedelta(minutes=5)
+    await coordinator._async_update_data()
+
+    assert client.async_get_home_numbers.await_count == 2
+    assert client.async_get_home_numbers.await_args_list[0].kwargs == {
+        "city": "Synthetic City",
+        "street": "Synthetic Street",
+    }
+    assert client.async_get_home_numbers.await_args_list[1].kwargs == {
+        "city": "Second Synthetic City",
+        "street": "Synthetic Street",
+    }
+
+
+@pytest.mark.asyncio
+async def test_cached_house_outage_stops_being_current_without_a_new_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _freeze_coordinator_time(monkeypatch)
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock(return_value=_poll_test_lookup(end="09:03 11.12.2026"))
+    client.async_get_group_schedule = AsyncMock(return_value=[])
+    coordinator = DtekDataUpdateCoordinator(
+        MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street", house_number="1"
+    )
+
+    first = await coordinator._async_update_data()
+    FrozenDateTime.current += timedelta(minutes=5)
+    second = await coordinator._async_update_data()
+
+    assert first.current_outage is not None
+    assert second.current_outage is None
+    client.async_get_home_numbers.assert_awaited_once()
+    assert client.async_get_group_schedule.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_due_house_lookup_is_retried_on_next_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    _freeze_coordinator_time(monkeypatch)
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock(
+        side_effect=[DtekConnectionError("portal unavailable"), _poll_test_lookup()]
+    )
+    client.async_get_group_schedule = AsyncMock(return_value=[])
+    coordinator = DtekDataUpdateCoordinator(
+        MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street"
+    )
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+    FrozenDateTime.current += timedelta(minutes=5)
+    state = await coordinator._async_update_data()
+
+    assert state.outage_data_available
+    assert client.async_get_home_numbers.await_count == 2
+    assert client.async_get_group_schedule.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_refresh_button_forces_house_lookup_with_fresh_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    _freeze_coordinator_time(monkeypatch)
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock(return_value=_poll_test_lookup())
+    client.async_get_group_schedule = AsyncMock(return_value=[])
+    coordinator = DtekDataUpdateCoordinator(
+        MagicMock(), client, "GPV1.2", city="Synthetic City", street="Synthetic Street"
+    )
+    await coordinator._async_update_data()
+    FrozenDateTime.current += timedelta(minutes=5)
+    coordinator.async_request_refresh = AsyncMock(side_effect=coordinator._async_update_data)
+    button = DtekRefreshButton(coordinator, "synthetic-entry", None, "GPV1.2")
+
+    await button.async_press()
+
+    assert client.async_get_home_numbers.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_fifteen_minute_schedule_and_house_intervals_fetch_both_each_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _freeze_coordinator_time(monkeypatch)
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock(return_value=_poll_test_lookup())
+    client.async_get_group_schedule = AsyncMock(return_value=[])
+    coordinator = DtekDataUpdateCoordinator(
+        MagicMock(),
+        client,
+        "GPV1.2",
+        city="Synthetic City",
+        street="Synthetic Street",
+        update_interval=timedelta(minutes=15),
+        house_update_interval=timedelta(minutes=15),
+    )
+
+    await coordinator._async_update_data()
+    FrozenDateTime.current += timedelta(minutes=15)
+    await coordinator._async_update_data()
+
+    assert client.async_get_home_numbers.await_count == 2
+    assert client.async_get_group_schedule.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_house_lookup_is_not_requested_without_city_and_street() -> None:
+    client = MagicMock()
+    client.async_get_home_numbers = AsyncMock()
+    client.async_get_group_schedule = AsyncMock(return_value=[])
+    coordinator = DtekDataUpdateCoordinator(MagicMock(), client, "GPV1.2")
+
+    await coordinator._async_update_data()
+
+    client.async_get_home_numbers.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -315,7 +598,7 @@ async def test_coordinator_cabinet_profile_update() -> None:
     """Test coordinator enriches state from the cabinet profile."""
     hass = MagicMock()
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(return_value=[])
+    client.async_get_group_schedule = AsyncMock(return_value=[])
     client.async_get_home_numbers = AsyncMock(return_value=MagicMock(houses={}))
     client.async_get_cabinet_profile = AsyncMock(
         return_value=DtekCabinetProfile(
@@ -364,7 +647,7 @@ async def test_coordinator_without_cabinet_leaves_fields_empty() -> None:
     """Without cabinet credentials no cabinet calls are made."""
     hass = MagicMock()
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(return_value=[])
+    client.async_get_group_schedule = AsyncMock(return_value=[])
     client.async_get_cabinet_profile = AsyncMock()
 
     coordinator = DtekDataUpdateCoordinator(hass=hass, client=client, group="GPV1.2")
@@ -383,7 +666,7 @@ async def test_coordinator_raises_update_failed_on_rate_limit() -> None:
     """A 429 from the portal surfaces as UpdateFailed, not a crash."""
     hass = MagicMock()
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(side_effect=DtekRateLimitError("429 Too Many Requests"))
+    client.async_get_group_schedule = AsyncMock(side_effect=DtekRateLimitError("429 Too Many Requests"))
 
     coordinator = DtekDataUpdateCoordinator(hass=hass, client=client, group="GPV1.2")
 
@@ -396,7 +679,7 @@ async def test_coordinator_raises_update_failed_on_connection_error() -> None:
     """Network failures surface as UpdateFailed with a descriptive reason."""
     hass = MagicMock()
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(side_effect=DtekConnectionError("connection reset"))
+    client.async_get_group_schedule = AsyncMock(side_effect=DtekConnectionError("connection reset"))
 
     coordinator = DtekDataUpdateCoordinator(hass=hass, client=client, group="GPV1.2")
 
@@ -409,7 +692,7 @@ async def test_coordinator_survives_cabinet_outage() -> None:
     """A failing cabinet must not fail the whole update."""
     hass = MagicMock()
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(return_value=[])
+    client.async_get_group_schedule = AsyncMock(return_value=[])
     client.async_get_cabinet_profile = AsyncMock(side_effect=DtekConnectionError("cabinet down"))
 
     coordinator = DtekDataUpdateCoordinator(
@@ -435,7 +718,7 @@ async def test_coordinator_retains_cabinet_metadata(failure: str, caplog: pytest
     client = MagicMock()
     client.async_get_home_numbers = AsyncMock(return_value=MagicMock(houses={}))
     now = datetime.now(DTEK_TIMEZONE)
-    client.async_get_schedule = AsyncMock(
+    client.async_get_group_schedule = AsyncMock(
         side_effect=[
             [
                 DtekOutageEvent(
@@ -508,7 +791,7 @@ async def test_coordinator_retains_cabinet_metadata(failure: str, caplog: pytest
 async def test_coordinator_cabinet_cache_is_instance_local() -> None:
     """Reloading or using another account cannot reuse an old profile."""
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(return_value=[])
+    client.async_get_group_schedule = AsyncMock(return_value=[])
     client.async_get_cabinet_profile = AsyncMock(
         side_effect=[DtekCabinetProfile(contract_capacity="40.2 kW"), DtekCabinetProfile()]
     )
@@ -529,7 +812,7 @@ async def test_coordinator_raises_update_failed_on_generic_api_error() -> None:
     """Any other DtekError surfaces as UpdateFailed via the generic handler."""
     hass = MagicMock()
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(side_effect=DtekError("unexpected payload"))
+    client.async_get_group_schedule = AsyncMock(side_effect=DtekError("unexpected payload"))
 
     coordinator = DtekDataUpdateCoordinator(hass=hass, client=client, group="GPV1.2")
 
@@ -543,7 +826,7 @@ async def test_coordinator_requests_reauth_for_rejected_configured_csrf_cookie()
     client.group_schedule = None
     client.has_csrf_cookie = True
     client.raise_if_portal_cooling_down = MagicMock()
-    client.async_get_schedule = AsyncMock(side_effect=DtekCsrfError("rejected"))
+    client.async_get_group_schedule = AsyncMock(side_effect=DtekCsrfError("rejected"))
     coordinator = DtekDataUpdateCoordinator(hass=MagicMock(), client=client, group="GPV1.2")
 
     with pytest.raises(ConfigEntryAuthFailed):
@@ -560,7 +843,7 @@ async def test_coordinator_builds_outage_from_house_info() -> None:
     """
     hass = MagicMock()
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(return_value=[])
+    client.async_get_group_schedule = AsyncMock(return_value=[])
     client.async_get_home_numbers = AsyncMock(
         return_value=DtekAddressLookupResult(
             result=True,
@@ -610,7 +893,7 @@ async def test_coordinator_deduplicates_house_and_schedule_events() -> None:
 
     hass = MagicMock()
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(return_value=[duplicate])
+    client.async_get_group_schedule = AsyncMock(return_value=[duplicate])
     client.async_get_home_numbers = AsyncMock(
         return_value=DtekAddressLookupResult(
             result=True,
@@ -646,7 +929,7 @@ async def test_coordinator_unaffected_house_yields_no_events() -> None:
     """An address with empty outage fields produces no events."""
     hass = MagicMock()
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(return_value=[])
+    client.async_get_group_schedule = AsyncMock(return_value=[])
     client.async_get_home_numbers = AsyncMock(
         return_value=DtekAddressLookupResult(
             result=True,
@@ -678,7 +961,7 @@ async def test_coordinator_matches_house_despite_format_difference() -> None:
     """
     hass = MagicMock()
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(return_value=[])
+    client.async_get_group_schedule = AsyncMock(return_value=[])
     client.async_get_home_numbers = AsyncMock(
         return_value=DtekAddressLookupResult(
             result=True,
@@ -721,7 +1004,7 @@ async def test_coordinator_exposes_schedule_version_and_table() -> None:
         }
     )
     client = MagicMock()
-    client.async_get_schedule = AsyncMock(return_value=[])
+    client.async_get_group_schedule = AsyncMock(return_value=[])
     client.group_schedule = schedule
     coordinator = DtekDataUpdateCoordinator(hass=MagicMock(), client=client, group="GPV1.2")
 

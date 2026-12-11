@@ -83,7 +83,8 @@
         "data": {
           "cabinet_portal": "Портал особистого кабінету",
           "password": "Пароль нового кабінету (лише якщо змінено)",
-          "update_interval": "Інтервал оновлення (хвилини)",
+          "update_interval": "Інтервал перевірки графіка (хвилини)",
+          "house_update_interval": "Інтервал оновлення стану будинку (хвилини)",
           "csrf_cookie": "Замінити доступ до порталу (необов'язково)"
         },
         "data_description": {"csrf_cookie": "Open the outages page in a browser, DevTools → Network → any `ajax` request → Copy as cURL, paste here."}
